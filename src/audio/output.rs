@@ -1,0 +1,282 @@
+//! Аудиовыход через CPAL: выбор устройства и формата, сборка потока.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use anyhow::{Result, anyhow};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{Device, ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
+
+use super::dsp::{CallbackState, Shared};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceEntry {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OutputInfo {
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub sample_format: String,
+    pub channels: usize,
+    /// Частота исходника, если включён ресемплер.
+    pub resampled_from: Option<u32>,
+}
+
+/// Выбор бэкенда вывода. `xx:null` — виртуальное устройство (поток по часам, любая частота, без звука):
+/// для CI и тестов без звуковой карты. `xx:none` — имитация отсутствия устройств.
+/// Переменная `XX_PLAYER_OUTPUT=null|none` задаёт то же для всего процесса; в `cargo test` по умолчанию `null`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Cpal,
+    Null,
+    /// Виртуальное устройство с одной частотой (`xx:null@48000`) — проверка ресемплера.
+    NullFixed(u32),
+    NoDevice,
+}
+
+pub const NULL_ID: &str = "xx:null";
+pub const NONE_ID: &str = "xx:none";
+
+pub fn backend_for(pref: Option<&str>) -> Backend {
+    match pref {
+        Some(NULL_ID) => return Backend::Null,
+        Some(NONE_ID) => return Backend::NoDevice,
+        Some(p) if p.starts_with("xx:null@") => {
+            if let Ok(r) = p["xx:null@".len()..].parse::<u32>() {
+                return Backend::NullFixed(r);
+            }
+        }
+        _ => {}
+    }
+    match std::env::var("XX_PLAYER_OUTPUT").as_deref() {
+        Ok("null") => Backend::Null,
+        Ok("none") => Backend::NoDevice,
+        Ok("cpal") => Backend::Cpal,
+        _ if cfg!(test) => Backend::Null,
+        _ => Backend::Cpal,
+    }
+}
+
+/// Виртуальный вывод: отдельный поток вызывает тот же callback DSP блоками по 10 мс по часам.
+pub struct NullStream {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NullStream {
+    pub fn start(mut state: CallbackState, rate: u32, channels: usize) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("xx-null-out".into())
+            .spawn(move || {
+                let frames = (rate as usize / 100).max(1);
+                let mut buf = vec![0.0f32; frames * channels];
+                let period = std::time::Duration::from_secs_f64(frames as f64 / rate as f64);
+                let mut next = std::time::Instant::now();
+                while !st.load(Ordering::Relaxed) {
+                    state.render(&mut buf);
+                    next += period;
+                    let now = std::time::Instant::now();
+                    // Дедлайны, а не «спать period»: при грубом таймере (Windows ~15.6 мс) поток
+                    // догоняет, и скорость остаётся 1.0; сильное отставание (>200 мс) — пересинхронизация.
+                    if next > now {
+                        std::thread::sleep(next - now);
+                    } else if now - next > std::time::Duration::from_millis(200) {
+                        next = now;
+                    }
+                }
+            })
+            .ok();
+        Self { stop, thread }
+    }
+}
+
+impl Drop for NullStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub enum Sink {
+    #[allow(dead_code)]
+    Cpal(cpal::Stream),
+    #[allow(dead_code)]
+    Null(NullStream),
+}
+
+pub fn list_devices() -> Vec<DeviceEntry> {
+    match backend_for(None) {
+        Backend::Null => {
+            return vec![DeviceEntry {
+                id: NULL_ID.into(),
+                name: "Виртуальный вывод (без звука)".into(),
+            }];
+        }
+        Backend::NoDevice => return vec![],
+        Backend::NullFixed(_) | Backend::Cpal => {}
+    }
+    let host = cpal::default_host();
+    let mut out = Vec::new();
+    if let Ok(devs) = host.output_devices() {
+        for d in devs {
+            let id = match d.id() {
+                Ok(id) => id.to_string(),
+                Err(_) => continue,
+            };
+            let name = d
+                .description()
+                .map(|x| x.name().to_string())
+                .unwrap_or_else(|_| id.clone());
+            out.push(DeviceEntry { id, name });
+        }
+    }
+    out
+}
+
+pub fn device_name(d: &Device) -> String {
+    d.description()
+        .map(|x| x.name().to_string())
+        .or_else(|_| d.id().map(|i| i.to_string()))
+        .unwrap_or_else(|_| "?".into())
+}
+
+/// Найти устройство по id; при неудаче — устройство по умолчанию (второй элемент `true`).
+pub fn find_device(pref: Option<&str>) -> Result<(Device, bool)> {
+    let host = cpal::default_host();
+    if let Some(id) = pref {
+        if let Ok(parsed) = id.parse()
+            && let Some(d) = host.device_by_id(&parsed)
+        {
+            return Ok((d, false));
+        }
+        if let Ok(devs) = host.output_devices() {
+            for d in devs {
+                if d.id().map(|i| i.to_string()).ok().as_deref() == Some(id) {
+                    return Ok((d, false));
+                }
+            }
+        }
+        let d = host
+            .default_output_device()
+            .ok_or_else(|| anyhow!("нет устройства вывода"))?;
+        return Ok((d, true));
+    }
+    let d = host
+        .default_output_device()
+        .ok_or_else(|| anyhow!("нет устройства вывода"))?;
+    Ok((d, false))
+}
+
+fn format_rank(f: SampleFormat) -> i32 {
+    match f {
+        SampleFormat::F32 => 100,
+        SampleFormat::I32 => 90,
+        SampleFormat::I24 => 85,
+        SampleFormat::F64 => 80,
+        SampleFormat::I16 => 50,
+        SampleFormat::U16 => 40,
+        _ => 10,
+    }
+}
+
+/// Предпочитаем родную частоту трека; иначе — конфигурация устройства по умолчанию.
+/// Возвращает конфигурацию и признак «частота совпала с исходником».
+pub fn choose_config(device: &Device, want_rate: u32, want_channels: usize) -> Result<(SupportedStreamConfig, bool)> {
+    let ranges: Vec<_> = device
+        .supported_output_configs()
+        .map_err(|e| anyhow!("устройство не отдаёт форматы: {e}"))?
+        .collect();
+    let mut best: Option<(i32, SupportedStreamConfig)> = None;
+    for r in ranges {
+        if r.min_sample_rate() <= want_rate && want_rate <= r.max_sample_rate() {
+            let ch = r.channels() as usize;
+            let preferred = if want_channels <= 2 { 2 } else { want_channels };
+            let ch_score = if ch == preferred {
+                50
+            } else if ch == want_channels {
+                45
+            } else if ch >= 2 {
+                20
+            } else {
+                0
+            };
+            let score = ch_score + format_rank(r.sample_format());
+            if let Some(cfg) = r.try_with_sample_rate(want_rate)
+                && best.as_ref().is_none_or(|(s, _)| score > *s)
+            {
+                best = Some((score, cfg));
+            }
+        }
+    }
+    if let Some((_, cfg)) = best {
+        return Ok((cfg, true));
+    }
+    let def = device
+        .default_output_config()
+        .map_err(|e| anyhow!("нет конфигурации по умолчанию: {e}"))?;
+    let native = def.sample_rate() == want_rate;
+    Ok((def, native))
+}
+
+pub fn build_stream(
+    device: &Device,
+    cfg: &SupportedStreamConfig,
+    state: CallbackState,
+    shared: Arc<Shared>,
+) -> Result<cpal::Stream> {
+    let config: StreamConfig = cfg.config();
+    let stream = match cfg.sample_format() {
+        SampleFormat::F32 => build::<f32>(device, config, state, shared),
+        SampleFormat::F64 => build::<f64>(device, config, state, shared),
+        SampleFormat::I32 => build::<i32>(device, config, state, shared),
+        SampleFormat::I24 => build::<cpal::I24>(device, config, state, shared),
+        SampleFormat::I16 => build::<i16>(device, config, state, shared),
+        SampleFormat::I8 => build::<i8>(device, config, state, shared),
+        SampleFormat::U16 => build::<u16>(device, config, state, shared),
+        SampleFormat::U8 => build::<u8>(device, config, state, shared),
+        SampleFormat::U32 => build::<u32>(device, config, state, shared),
+        other => return Err(anyhow!("формат вывода {other} не поддерживается")),
+    }?;
+    stream.play().map_err(|e| anyhow!("не удалось запустить поток: {e}"))?;
+    Ok(stream)
+}
+
+fn build<T>(
+    device: &Device,
+    config: StreamConfig,
+    mut state: CallbackState,
+    shared: Arc<Shared>,
+) -> Result<cpal::Stream>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    // Буфер для конвертации выделяется здесь, до запуска потока.
+    let mut tmp = vec![0.0f32; state.scratch.len()];
+    let err_shared = shared.clone();
+    device
+        .build_output_stream::<T, _, _>(
+            config,
+            move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
+                for chunk in data.chunks_mut(tmp.len()) {
+                    let t = &mut tmp[..chunk.len()];
+                    state.render(t);
+                    for (d, s) in chunk.iter_mut().zip(t.iter()) {
+                        *d = T::from_sample(*s);
+                    }
+                }
+            },
+            move |err: cpal::Error| match err.kind() {
+                ErrorKind::Xrun | ErrorKind::RealtimeDenied => {}
+                _ => err_shared.device_error.store(true, Ordering::Relaxed),
+            },
+            None,
+        )
+        .map_err(|e| anyhow!("не удалось открыть поток: {e}"))
+}

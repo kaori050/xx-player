@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  # Детерминированные проверки без звуковой карты и без запросов к терминалу:
+  # вывод идёт на виртуальное устройство (поток по часам с тем же DSP), графика не опрашивается.
+  XX_PLAYER_OUTPUT: "null"
+  XX_PLAYER_NO_GRAPHICS_QUERY: "1"
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Linux build dependencies (ALSA for CPAL)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: cargo build --release
+        run: cargo build --release --locked
+
+      - name: Smoke test of the release binary (no audio device needed)
+        shell: bash
+        run: |
+          bin=target/release/xx-player
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          "$bin" --help
+          "$bin" --gen-test-media "$RUNNER_TEMP/xx-media"
+          "$bin" --list-devices
+          # play / pause / seek / смена трека 44.1 → 96 кГц на виртуальном устройстве
+          "$bin" --check-playback \
+            "$RUNNER_TEMP/xx-media/Синтетика/Низы/01 Бас 62 Гц.flac" \
+            "$RUNNER_TEMP/xx-media/Синтетика/Тоны (Hi-Res)/01 Ля 440.flac"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: xx-player-${{ runner.os }}
+          path: |
+            target/release/xx-player
+            target/release/xx-player.exe
+          if-no-files-found: error

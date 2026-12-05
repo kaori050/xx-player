@@ -1,0 +1,418 @@
+//! Общее состояние аудиопотока и обработка блока в callback.
+//!
+//! Всё, что здесь вызывается из callback, не выделяет память, не блокирует
+//! и не делает I/O: только атомики, заранее выделенные буферы и кольцевые очереди.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use ringbuf::traits::{Consumer, Observer, Producer};
+use ringbuf::{HeapCons, HeapProd};
+
+use super::eq::{EqParams, EqProcessor};
+
+/// f32 в атомике.
+#[derive(Default)]
+pub struct AtomicF32(AtomicU32);
+impl AtomicF32 {
+    pub fn new(v: f32) -> Self {
+        Self(AtomicU32::new(v.to_bits()))
+    }
+    pub fn load(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+    pub fn store(&self, v: f32) {
+        self.0.store(v.to_bits(), Ordering::Relaxed)
+    }
+    /// Максимум для неотрицательных значений (порядок битов совпадает с порядком чисел).
+    pub fn fetch_max(&self, v: f32) {
+        self.0.fetch_max(v.max(0.0).to_bits(), Ordering::Relaxed);
+    }
+    pub fn take(&self) -> f32 {
+        f32::from_bits(self.0.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// Состояние, разделяемое UI, движком и callback.
+pub struct Shared {
+    pub paused: AtomicBool,
+    /// Линейная громкость 0..1 (в Direct игнорируется).
+    pub volume: AtomicF32,
+    pub direct: AtomicBool,
+    pub limiter: AtomicBool,
+    /// Предусиление DSP в дБ: ReplayGain + ручное + авто (считается вне callback).
+    pub pre_gain_db: AtomicF32,
+    pub eq: EqParams,
+
+    /// Сброс буферов: движок увеличивает `flush_gen`, callback очищает очередь и отвечает `flush_ack`.
+    pub flush_gen: AtomicU64,
+    pub flush_ack: AtomicU64,
+    /// Кадры, выведенные с момента последнего сброса (для позиции).
+    pub frames_played: AtomicU64,
+    /// Позиция (сек) в момент последнего сброса, f64 в битах.
+    pub base_pos: AtomicU64,
+    pub out_rate: AtomicU32,
+    pub out_channels: AtomicU32,
+
+    pub clip_events: AtomicU64,
+    pub underruns: AtomicU64,
+    pub limiter_gr_db: AtomicF32,
+    pub peak_pre: AtomicF32,
+    pub peak_post: AtomicF32,
+    /// Пики после DSP по каналам L/R (для VU-метров Hi-Fi).
+    pub peak_l: AtomicF32,
+    pub peak_r: AtomicF32,
+    pub device_error: AtomicBool,
+    /// Callback жив (увеличивается при каждом вызове).
+    pub callbacks: AtomicU64,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            paused: AtomicBool::new(true),
+            volume: AtomicF32::new(0.8),
+            direct: AtomicBool::new(false),
+            limiter: AtomicBool::new(true),
+            pre_gain_db: AtomicF32::new(0.0),
+            eq: EqParams::default(),
+            flush_gen: AtomicU64::new(0),
+            flush_ack: AtomicU64::new(0),
+            frames_played: AtomicU64::new(0),
+            base_pos: AtomicU64::new(0f64.to_bits()),
+            out_rate: AtomicU32::new(0),
+            out_channels: AtomicU32::new(0),
+            clip_events: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+            limiter_gr_db: AtomicF32::new(0.0),
+            peak_pre: AtomicF32::new(0.0),
+            peak_post: AtomicF32::new(0.0),
+            peak_l: AtomicF32::new(0.0),
+            peak_r: AtomicF32::new(0.0),
+            device_error: AtomicBool::new(false),
+            callbacks: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Shared {
+    pub fn position_secs(&self) -> f64 {
+        let base = f64::from_bits(self.base_pos.load(Ordering::Relaxed));
+        let rate = self.out_rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return base;
+        }
+        base + self.frames_played.load(Ordering::Relaxed) as f64 / rate as f64
+    }
+}
+
+pub fn db_to_lin(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+pub fn lin_to_db(x: f32) -> f32 {
+    if x <= 1e-9 { -180.0 } else { 20.0 * x.log10() }
+}
+
+/// Пиковый лимитер без lookahead: мгновенная атака, экспоненциальное отпускание.
+pub struct Limiter {
+    threshold: f32,
+    gain: f32,
+    release_coef: f32,
+}
+
+impl Limiter {
+    pub fn new(sample_rate: u32) -> Self {
+        let release_s = 0.08;
+        Self {
+            threshold: db_to_lin(-0.3),
+            gain: 1.0,
+            release_coef: (-1.0 / (release_s * sample_rate.max(1) as f32)).exp(),
+        }
+    }
+
+    /// Возвращает минимальное усиление за блок (для индикатора).
+    pub fn process(&mut self, buf: &mut [f32], channels: usize) -> f32 {
+        let mut min_gain = 1.0f32;
+        for frame in buf.chunks_exact_mut(channels.max(1)) {
+            let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            let target = if peak > self.threshold {
+                self.threshold / peak
+            } else {
+                1.0
+            };
+            if target < self.gain {
+                self.gain = target;
+            } else {
+                self.gain = target + (self.gain - target) * self.release_coef;
+            }
+            for s in frame.iter_mut() {
+                *s *= self.gain;
+            }
+            min_gain = min_gain.min(self.gain);
+        }
+        min_gain
+    }
+
+    pub fn reset(&mut self) {
+        self.gain = 1.0;
+    }
+}
+
+/// Состояние callback: всё выделено заранее при создании потока.
+pub struct CallbackState {
+    pub cons: HeapCons<f32>,
+    pub analysis: HeapProd<f32>,
+    pub shared: Arc<Shared>,
+    pub eq: EqProcessor,
+    pub limiter: Limiter,
+    pub scratch: Vec<f32>,
+    pub mono: Vec<f32>,
+    pub channels: usize,
+    seen_flush: u64,
+    gain: f32,
+    pause_gain: f32,
+    pause_step: f32,
+}
+
+pub const SCRATCH_FRAMES: usize = 8192;
+
+impl CallbackState {
+    pub fn new(
+        cons: HeapCons<f32>,
+        analysis: HeapProd<f32>,
+        shared: Arc<Shared>,
+        channels: usize,
+        sample_rate: u32,
+    ) -> Self {
+        let mut eq = EqProcessor::new(sample_rate);
+        eq.configure_now(&shared.eq);
+        let seen_flush = shared.flush_gen.load(Ordering::Acquire);
+        let paused = shared.paused.load(Ordering::Relaxed);
+        Self {
+            cons,
+            analysis,
+            eq,
+            limiter: Limiter::new(sample_rate),
+            scratch: vec![0.0; SCRATCH_FRAMES * channels.max(1)],
+            mono: vec![0.0; SCRATCH_FRAMES],
+            channels: channels.max(1),
+            seen_flush,
+            gain: 1.0,
+            pause_gain: if paused { 0.0 } else { 1.0 },
+            // ~10 мс плавного входа/выхода из паузы.
+            pause_step: 1.0 / (0.010 * sample_rate.max(1) as f32),
+            shared,
+        }
+    }
+
+    /// Заполнить `out` (interleaved f32). Конвертация в формат устройства — снаружи.
+    pub fn render(&mut self, out: &mut [f32]) {
+        let sh = &*self.shared;
+        sh.callbacks.fetch_add(1, Ordering::Relaxed);
+        let ch = self.channels;
+
+        let flush_id = sh.flush_gen.load(Ordering::Acquire);
+        if flush_id != self.seen_flush {
+            let n = self.cons.occupied_len();
+            self.cons.skip(n);
+            self.eq.reset();
+            self.limiter.reset();
+            sh.frames_played.store(0, Ordering::Relaxed);
+            self.seen_flush = flush_id;
+            sh.flush_ack.store(flush_id, Ordering::Release);
+        }
+
+        let paused = sh.paused.load(Ordering::Relaxed);
+        if paused && self.pause_gain <= 0.0 {
+            out.fill(0.0);
+            return;
+        }
+
+        let direct = sh.direct.load(Ordering::Relaxed);
+        let target_gain = if direct {
+            1.0
+        } else {
+            sh.volume.load().clamp(0.0, 1.0) * db_to_lin(sh.pre_gain_db.load())
+        };
+
+        let mut offset = 0;
+        while offset < out.len() {
+            let len = (out.len() - offset).min(self.scratch.len());
+            let len = len - len % ch;
+            if len == 0 {
+                out[offset..].fill(0.0);
+                break;
+            }
+            let block = &mut self.scratch[..len];
+            let got = self.cons.pop_slice(block);
+            if got < len {
+                block[got..].fill(0.0);
+                if !paused {
+                    sh.underruns.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let frames_got = got / ch;
+            sh.frames_played.fetch_add(frames_got as u64, Ordering::Relaxed);
+
+            // Метр до DSP.
+            let pre = block.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            sh.peak_pre.fetch_max(pre);
+
+            if !direct {
+                // Предусиление + громкость, плавно (без щелчков).
+                let step = (target_gain - self.gain) / (len / ch).max(1) as f32;
+                for frame in block.chunks_exact_mut(ch) {
+                    self.gain += step;
+                    for s in frame.iter_mut() {
+                        *s *= self.gain;
+                    }
+                }
+                self.gain = target_gain;
+                self.eq.process(block, ch, &sh.eq);
+                if sh.limiter.load(Ordering::Relaxed) {
+                    let g = self.limiter.process(block, ch);
+                    sh.limiter_gr_db.store((-lin_to_db(g)).max(0.0));
+                } else {
+                    sh.limiter_gr_db.store(0.0);
+                }
+            }
+
+            // Пауза: плавный выход/вход.
+            if paused || self.pause_gain < 1.0 {
+                for frame in block.chunks_exact_mut(ch) {
+                    if paused {
+                        self.pause_gain = (self.pause_gain - self.pause_step).max(0.0);
+                    } else {
+                        self.pause_gain = (self.pause_gain + self.pause_step).min(1.0);
+                    }
+                    for s in frame.iter_mut() {
+                        *s *= self.pause_gain;
+                    }
+                }
+            }
+
+            let mut post = 0.0f32;
+            let mut clipped = false;
+            for s in block.iter_mut() {
+                let a = s.abs();
+                post = post.max(a);
+                if a > 1.0 {
+                    clipped = true;
+                    *s = s.clamp(-1.0, 1.0);
+                }
+            }
+            sh.peak_post.fetch_max(post);
+            let (mut pl, mut pr) = (0.0f32, 0.0f32);
+            for frame in block.chunks_exact(ch) {
+                pl = pl.max(frame[0].abs());
+                pr = pr.max(frame[if ch > 1 { 1 } else { 0 }].abs());
+            }
+            sh.peak_l.fetch_max(pl);
+            sh.peak_r.fetch_max(pr);
+            if clipped {
+                sh.clip_events.fetch_add(1, Ordering::Relaxed);
+            }
+
+            // Копия для анализатора (моно), без ожидания: лишнее отбрасывается.
+            let frames = len / ch;
+            let mono = &mut self.mono[..frames];
+            for (m, frame) in mono.iter_mut().zip(block.chunks_exact(ch)) {
+                *m = frame.iter().sum::<f32>() / ch as f32;
+            }
+            let _ = self.analysis.push_slice(mono);
+
+            out[offset..offset + len].copy_from_slice(block);
+            offset += len;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ringbuf::HeapRb;
+    use ringbuf::traits::Split;
+
+    fn setup(ch: usize) -> (HeapProd<f32>, CallbackState, HeapCons<f32>, Arc<Shared>) {
+        let (prod, cons) = HeapRb::<f32>::new(1 << 16).split();
+        let (aprod, acons) = HeapRb::<f32>::new(1 << 14).split();
+        let shared = Arc::new(Shared::default());
+        shared.paused.store(false, Ordering::Relaxed);
+        shared.volume.store(1.0);
+        let cb = CallbackState::new(cons, aprod, shared.clone(), ch, 48_000);
+        (prod, cb, acons, shared)
+    }
+
+    #[test]
+    fn direct_mode_is_bit_transparent() {
+        let (mut prod, mut cb, _a, sh) = setup(2);
+        sh.direct.store(true, Ordering::Relaxed);
+        sh.volume.store(0.1);
+        sh.pre_gain_db.store(-6.0);
+        let mut g = [0.0; 10];
+        g[5] = 12.0;
+        sh.eq.set(true, &g);
+        let input: Vec<f32> = (0..2048).map(|i| ((i as f32) * 0.01).sin() * 0.9).collect();
+        prod.push_slice(&input);
+        let mut out = vec![0.0; 2048];
+        cb.render(&mut out);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn clipping_is_detected_and_limiter_prevents_it() {
+        let (mut prod, mut cb, _a, sh) = setup(1);
+        sh.limiter.store(false, Ordering::Relaxed);
+        sh.pre_gain_db.store(6.0);
+        let input = vec![0.9f32; 4096];
+        prod.push_slice(&input);
+        let mut out = vec![0.0; 4096];
+        cb.render(&mut out);
+        assert!(sh.clip_events.load(Ordering::Relaxed) > 0);
+        assert!(out.iter().all(|s| s.abs() <= 1.0));
+
+        sh.clip_events.store(0, Ordering::Relaxed);
+        sh.limiter.store(true, Ordering::Relaxed);
+        prod.push_slice(&input);
+        cb.render(&mut out);
+        assert_eq!(sh.clip_events.load(Ordering::Relaxed), 0);
+        assert!(sh.limiter_gr_db.load() > 0.0);
+    }
+
+    #[test]
+    fn flush_drops_old_pcm_and_acks() {
+        let (mut prod, mut cb, _a, sh) = setup(1);
+        sh.direct.store(true, Ordering::Relaxed);
+        prod.push_slice(&[0.5f32; 1000]);
+        sh.flush_gen.fetch_add(1, Ordering::Release);
+        let mut out = vec![1.0; 256];
+        cb.render(&mut out);
+        assert!(out.iter().all(|s| *s == 0.0));
+        assert_eq!(sh.flush_ack.load(Ordering::Acquire), 1);
+        assert_eq!(cb.cons.occupied_len(), 0);
+    }
+
+    #[test]
+    fn pause_outputs_silence_without_consuming() {
+        let (mut prod, mut cb, _a, sh) = setup(1);
+        sh.paused.store(true, Ordering::Relaxed);
+        prod.push_slice(&[0.5f32; 4096]);
+        let mut out = vec![0.0; 1024];
+        cb.render(&mut out); // плавный выход
+        cb.render(&mut out);
+        assert!(out.iter().all(|s| *s == 0.0));
+        let left = cb.cons.occupied_len();
+        cb.render(&mut out);
+        assert_eq!(cb.cons.occupied_len(), left);
+    }
+
+    #[test]
+    fn analysis_copy_is_produced() {
+        let (mut prod, mut cb, acons, _sh) = setup(2);
+        prod.push_slice(&[0.25f32; 2048]);
+        let mut out = vec![0.0; 2048];
+        cb.render(&mut out);
+        assert_eq!(acons.occupied_len(), 1024);
+    }
+}

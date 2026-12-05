@@ -1,0 +1,1829 @@
+//! Отрисовка всех экранов (Ratatui).
+
+use std::time::Instant;
+
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::symbols::Marker;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::canvas::{Canvas, Line as CLine, Points};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Tabs, Widget, Wrap,
+};
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::{App, NarrowTab, Screen, fmt_time};
+use crate::audio::PlayState;
+use crate::audio::eq::{self, BAND_COUNT, BAND_HZ, GAIN_MAX_DB};
+use crate::config::{
+    ColorScheme, ImageMode, LayoutStyle, LibraryFilter, OutputMode, ReplayGainMode, StartupMode, VinylMotion,
+};
+use crate::i18n::Lang;
+use crate::session::Repeat;
+use crate::ui::art::{self, Backend};
+use crate::ui::keys::{
+    ADD_ROOT_OPTIONS, MORE_ITEMS, MoreItem, Provider, Row, SettingItem, settings_items, settings_rows,
+};
+use crate::ui::theme::{self, Theme, th};
+use crate::visual;
+
+pub const NARROW_WIDTH: u16 = 80;
+
+fn block(title: &str) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(th().dim))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(th().accent).bold(),
+        ))
+}
+
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.width() <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if w + cw + 1 > max {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    let t = Theme::new(app.settings.appearance.color, app.truecolor);
+    theme::set(t);
+    f.render_widget(Block::default().style(t.base()), area);
+    match app.screen.clone() {
+        Screen::Mini => draw_mini(f, app, area, false),
+        Screen::Demo => draw_mini(f, app, area, true),
+        Screen::AddRoot { first_run } => draw_add_root(f, app, area, first_run),
+        Screen::Browse => draw_browse(f, app, area),
+        Screen::Roots => draw_roots(f, app, area),
+        Screen::Settings => draw_settings(f, app, area),
+        Screen::Eq => draw_eq(f, app, area),
+        Screen::Help => draw_help(f, app, area),
+        Screen::Main => draw_main(f, app, area),
+    }
+    if app.search.is_some() {
+        draw_search(f, app, area);
+    }
+    if app.picker.is_some() {
+        draw_picker(f, app, area);
+    }
+    if app.more_menu.is_some() {
+        draw_more(f, app, area);
+    }
+    if app.cover_picker.is_some() {
+        draw_cover_picker(f, app, area);
+    }
+    if app.flac.is_some() {
+        crate::ui::flac::draw(f, app, area);
+    }
+    if app.prompt.is_some() {
+        draw_prompt(f, app, area);
+    }
+}
+
+// ---------------------------------------------------------------- главное окно
+
+fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
+    if area.height < 10 || area.width < 30 {
+        draw_mini(f, app, area, false);
+        return;
+    }
+    let narrow = area.width < NARROW_WIDTH;
+    let rows = Layout::vertical([Constraint::Min(5), Constraint::Length(5), Constraint::Length(1)]).split(area);
+    if narrow {
+        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(rows[0]);
+        let titles = [app.t("tab_library"), app.t("tab_info"), app.t("tab_queue")];
+        let sel = match app.narrow_tab {
+            NarrowTab::Library => 0,
+            NarrowTab::Info => 1,
+            NarrowTab::Queue => 2,
+        };
+        f.render_widget(
+            Tabs::new(titles.iter().map(|t| Line::from(*t)))
+                .select(sel)
+                .highlight_style(th().badge())
+                .divider("│"),
+            parts[0],
+        );
+        match app.narrow_tab {
+            NarrowTab::Info => draw_info(f, app, parts[1]),
+            _ => draw_library(f, app, parts[1]),
+        }
+    } else {
+        let cols = Layout::horizontal([Constraint::Percentage(56), Constraint::Percentage(44)]).split(rows[0]);
+        draw_library(f, app, cols[0]);
+        draw_info(f, app, cols[1]);
+    }
+    draw_transport(f, app, rows[1]);
+    draw_status(f, app, rows[2]);
+}
+
+fn filter_label(app: &App) -> &'static str {
+    match app.settings.filter {
+        LibraryFilter::All => app.t("filter_all"),
+        LibraryFilter::Flac => "FLAC",
+        LibraryFilter::HiRes => "Hi-Res",
+    }
+}
+
+fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
+    let crumbs: Vec<String> = app.levels.iter().map(|l| app.nav_title(&l.nav)).collect();
+    let title = format!(
+        "{} · {}",
+        truncate(&crumbs.join(" › "), area.width.saturating_sub(16) as usize),
+        filter_label(app)
+    );
+    let items = app.items();
+    let inner_w = area.width.saturating_sub(4) as usize;
+    let list_items: Vec<ListItem> = if items.is_empty() {
+        let msg = if app.tracks.is_empty() && app.roots.is_empty() {
+            app.t("empty_library_hint")
+        } else if app.tracks.is_empty() && app.scanning() {
+            app.t("scanning_hint")
+        } else if app.tracks.is_empty() {
+            app.t("no_audio_hint")
+        } else {
+            app.t("empty_list")
+        };
+        vec![ListItem::new(Line::from(Span::styled(
+            msg,
+            Style::default().fg(th().dim),
+        )))]
+    } else {
+        items
+            .iter()
+            .map(|it| {
+                let dw = it.detail.width();
+                let lw = inner_w.saturating_sub(dw + 2);
+                let label = truncate(&it.label, lw);
+                let pad = inner_w.saturating_sub(label.width() + dw);
+                let playing = match &it.kind {
+                    crate::app::ItemKind::Track(p) => app.status.path.as_ref() == Some(p),
+                    _ => false,
+                };
+                let style = if playing {
+                    Style::default().fg(th().accent).bold()
+                } else {
+                    Style::default()
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(label, style),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(it.detail.clone(), Style::default().fg(th().dim)),
+                ]))
+            })
+            .collect()
+    };
+    let mut list_items = list_items;
+    if app.tracks.is_empty() && !items.is_empty() && app.levels.len() == 1 {
+        // Подсказка под пунктами меню; выделить её нельзя (move_sel ограничен числом пунктов).
+        let hint = if app.roots.is_empty() {
+            app.t("empty_library_hint")
+        } else if app.scanning() {
+            app.t("scanning_hint")
+        } else {
+            app.t("no_audio_hint")
+        };
+        list_items.push(ListItem::new(""));
+        list_items.push(ListItem::new(Line::from(Span::styled(
+            hint,
+            Style::default().fg(th().warn),
+        ))));
+    }
+    let sel = app.level().sel.min(items.len().saturating_sub(1));
+    let mut state = ListState::default().with_selected(Some(sel));
+    let list = List::new(list_items)
+        .block(block(&title))
+        .highlight_style(th().sel())
+        .highlight_symbol("› ");
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn info_track(app: &mut App) -> (Option<crate::library::Track>, bool) {
+    let track = app.current_track().cloned();
+    let playing = track.is_some();
+    let t = track.or_else(|| match app.selected_item().map(|i| i.kind) {
+        Some(crate::app::ItemKind::Track(p)) => app.track(&p).cloned(),
+        _ => None,
+    });
+    (t, playing)
+}
+
+fn track_lines(app: &App, t: &crate::library::Track, playing: bool) -> Vec<Line<'static>> {
+    let th = th();
+    let kv = |k: &str, v: String| {
+        Line::from(vec![
+            Span::styled(format!("{k}: "), Style::default().fg(th.dim)),
+            Span::styled(v, Style::default().fg(th.fg)),
+        ])
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(t.title.clone(), Style::default().fg(th.fg).bold())),
+        kv(app.t("artist"), t.artist.clone()),
+        kv(app.t("album"), t.album.clone()),
+        kv(app.t("disc_track"), format!("{} / {}", t.disc, t.track_no)),
+        kv(
+            app.t("file"),
+            format!(
+                "{} · {} {} · {} Hz · {} {}",
+                t.codec,
+                t.bits,
+                app.t("bit"),
+                t.sample_rate,
+                t.channels,
+                app.t("ch")
+            ),
+        ),
+    ];
+    if t.is_hires() {
+        lines.push(Line::from(Span::styled("Hi-Res", Style::default().fg(th.warn).bold())));
+    }
+    if let (Some(src), true) = (&app.status.source, playing) {
+        lines.push(kv(
+            app.t("decoder"),
+            format!(
+                "{} {}",
+                src.sample_format,
+                src.bits_per_sample.map(|b| format!("{b} bit")).unwrap_or_default()
+            ),
+        ));
+    }
+    if let Some(c) = &app.cover {
+        let src = match c.source {
+            crate::cover::CoverSource::Manual => app.t("cover_src_manual"),
+            crate::cover::CoverSource::Tag => app.t("cover_src_tag"),
+            crate::cover::CoverSource::Folder => app.t("cover_src_folder"),
+            crate::cover::CoverSource::Cache => app.t("cover_src_cache"),
+            crate::cover::CoverSource::Online => "Cover Art Archive",
+            crate::cover::CoverSource::None => {
+                if c.candidates.len() > 1 {
+                    app.t("cover_src_ambiguous")
+                } else {
+                    app.t("cover_src_none")
+                }
+            }
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{}: {src}", app.t("cover")),
+            Style::default().fg(th.dim),
+        )));
+    }
+    lines
+}
+
+fn backend(app: &App) -> Backend {
+    art::choose_backend(app.settings.appearance.images, app.art.detected())
+}
+
+fn draw_info(f: &mut Frame, app: &mut App, area: Rect) {
+    match app.settings.appearance.layout {
+        LayoutStyle::Vinyl => draw_info_vinyl(f, app, area),
+        LayoutStyle::Hifi => draw_info_hifi(f, app, area),
+        LayoutStyle::Minimal => draw_info_minimal(f, app, area),
+    }
+}
+
+fn spectrum(f: &mut Frame, app: &mut App, area: Rect) {
+    if area.height >= 2 {
+        app.update_visual();
+        let bars = app.analyzer.bars.clone();
+        SpectrumWidget {
+            bars: &bars,
+            peaks: None,
+        }
+        .render(area, f.buffer_mut());
+    }
+}
+
+/// «Винил»: вращающаяся пластинка, под ней сведения о треке.
+fn draw_info_vinyl(f: &mut Frame, app: &mut App, area: Rect) {
+    let b = block(app.t("layout_vinyl"));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    if inner.height < 3 {
+        return;
+    }
+    let (track, playing) = info_track(app);
+    let text_h = 8u16.min(inner.height / 2);
+    let spec_h = if inner.height > 26 { 4 } else { 0 };
+    let parts = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(text_h),
+        Constraint::Length(spec_h),
+    ])
+    .split(inner);
+    let be = backend(app);
+    let animated = art::vinyl_animated(
+        app.settings.appearance.vinyl_motion,
+        be,
+        app.settings.visual.reduce_motion,
+    );
+    let is_playing = app.status.state == PlayState::Playing;
+    let label = track
+        .as_ref()
+        .map(|t| t.album.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "XX".into());
+    let t = th();
+    app.art.render_vinyl(
+        f,
+        parts[0],
+        be,
+        animated,
+        is_playing,
+        &t,
+        &truncate(&label, parts[0].width.saturating_sub(6) as usize),
+    );
+    match &track {
+        Some(tr) => f.render_widget(
+            Paragraph::new(track_lines(app, tr, playing)).wrap(Wrap { trim: true }),
+            parts[1],
+        ),
+        None => f.render_widget(
+            Paragraph::new(app.t("nothing_playing"))
+                .style(Style::default().fg(t.dim))
+                .alignment(Alignment::Center),
+            parts[1],
+        ),
+    }
+    spectrum(f, app, parts[2]);
+}
+
+/// «Минимал»: статичная квадратная обложка без декоративной рамки, текст под ней.
+fn draw_info_minimal(f: &mut Frame, app: &mut App, area: Rect) {
+    let (track, playing) = info_track(app);
+    let inner = Rect {
+        x: area.x + 1,
+        width: area.width.saturating_sub(2),
+        ..area
+    };
+    let parts = Layout::vertical([Constraint::Min(3), Constraint::Length(1), Constraint::Length(3)]).split(inner);
+    let be = backend(app);
+    let t = th();
+    let rm = app.settings.visual.reduce_motion;
+    let ph = app.t("no_cover");
+    app.art.render_cover(f, parts[0], be, &t, rm, ph);
+    if let Some(tr) = &track {
+        let lines = vec![
+            Line::from(Span::styled(tr.title.clone(), Style::default().fg(t.fg).bold())).centered(),
+            Line::from(Span::styled(
+                format!(
+                    "{} — {}",
+                    if tr.artist.is_empty() {
+                        app.unknown_artist()
+                    } else {
+                        tr.artist.clone()
+                    },
+                    tr.album
+                ),
+                Style::default().fg(t.dim),
+            ))
+            .centered(),
+            Line::from(Span::styled(
+                format!("{} {}/{}", tr.codec, tr.bits, tr.sample_rate as f32 / 1000.0),
+                Style::default().fg(t.dim),
+            ))
+            .centered(),
+        ];
+        let _ = playing;
+        f.render_widget(Paragraph::new(lines), parts[2]);
+    } else {
+        f.render_widget(
+            Paragraph::new(Line::from(app.t("nothing_playing")).centered()).style(Style::default().fg(t.dim)),
+            parts[2],
+        );
+    }
+}
+
+// Сегментные цифры 3×3 (оригинальный рисунок для «Hi-Fi 90-х»).
+const SEG: [[&str; 3]; 10] = [
+    ["┏━┓", "┃ ┃", "┗━┛"],
+    ["  ┓", "  ┃", "  ┻"],
+    ["╺━┓", "┏━┛", "┗━╸"],
+    ["╺━┓", " ━┫", "╺━┛"],
+    ["╻ ╻", "┗━┫", "  ╹"],
+    ["┏━╸", "┗━┓", "╺━┛"],
+    ["┏━╸", "┣━┓", "┗━┛"],
+    ["╺━┓", "  ┃", "  ╹"],
+    ["┏━┓", "┣━┫", "┗━┛"],
+    ["┏━┓", "┗━┫", "╺━┛"],
+];
+
+/// Сегментный таймер «MM:SS»: незажжённые сегменты — бледные восьмёрки (как у ЖК).
+pub fn draw_segment_time(buf: &mut Buffer, x: u16, y: u16, text: &str, lit: Style, unlit: Style) -> u16 {
+    let mut cx = x;
+    for ch in text.chars() {
+        if ch == ':' {
+            for (r, s) in ["  ", "▪ ", "▪ "].iter().enumerate() {
+                buf.set_string(cx, y + r as u16, s, lit);
+            }
+            cx += 2;
+            continue;
+        }
+        let Some(d) = ch.to_digit(10) else { continue };
+        for r in 0..3 {
+            buf.set_string(cx, y + r as u16, SEG[8][r], unlit);
+            for (i, c) in SEG[d as usize][r].chars().enumerate() {
+                if c != ' ' {
+                    buf.set_string(cx + i as u16, y + r as u16, c.to_string(), lit);
+                }
+            }
+        }
+        cx += 4;
+    }
+    cx - x
+}
+
+fn vu_line(label: &str, peak: f32, width: u16, t: &Theme) -> Line<'static> {
+    let db = if peak <= 1e-6 { -60.0 } else { 20.0 * peak.log10() };
+    let w = (width as usize).saturating_sub(12).max(8);
+    // Шкала −40…+3 dB; отметка 0 dB — на 40/43 ширины.
+    let frac = ((db + 40.0) / 43.0).clamp(0.0, 1.0);
+    let n = (frac * w as f32).round() as usize;
+    let zero = (40.0 / 43.0 * w as f32) as usize;
+    let mut spans = vec![Span::styled(format!("{label} "), Style::default().fg(t.dim))];
+    for i in 0..w {
+        let c = if i >= zero {
+            t.err
+        } else if i + w / 6 >= zero {
+            t.warn
+        } else {
+            t.accent
+        };
+        let (sym, st) = if i < n {
+            ("▮", Style::default().fg(c))
+        } else {
+            ("▯", Style::default().fg(t.faint))
+        };
+        spans.push(Span::styled(sym, st));
+    }
+    spans.push(Span::styled(
+        if db <= -59.0 {
+            "   -∞".to_string()
+        } else {
+            format!(" {db:>+4.0}")
+        },
+        Style::default().fg(t.dim),
+    ));
+    Line::from(spans)
+}
+
+/// «Hi-Fi 90-х»: моноширинный дисплей, сегментный таймер, VU-метры L/R.
+fn draw_info_hifi(f: &mut Frame, app: &mut App, area: Rect) {
+    let t = th();
+    let b = block("XX-90 DIGITAL").border_type(BorderType::Double);
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    if inner.height < 6 || inner.width < 24 {
+        let (track, _) = info_track(app);
+        let s = track.map(|t| t.title).unwrap_or_default();
+        f.render_widget(Paragraph::new(truncate(&s, inner.width as usize)), inner);
+        return;
+    }
+    let (track, playing) = info_track(app);
+    let show_cover = inner.width >= 56 && inner.height >= 14;
+    let cols = if show_cover {
+        Layout::horizontal([Constraint::Length(inner.height.min(16) * 2), Constraint::Min(20)]).split(inner)
+    } else {
+        Layout::horizontal([Constraint::Length(0), Constraint::Min(20)]).split(inner)
+    };
+    if show_cover {
+        let be = backend(app);
+        let rm = app.settings.visual.reduce_motion;
+        let ph = app.t("no_cover");
+        let ca = Rect {
+            height: cols[0].width / 2,
+            ..cols[0]
+        };
+        app.art.render_cover(f, ca, be, &t, rm, ph);
+    }
+    let d = cols[1];
+    let disp = Rect {
+        x: d.x + 1,
+        width: d.width.saturating_sub(1),
+        ..d
+    };
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .split(disp);
+    let lcd = Style::default().fg(t.accent).bg(t.panel);
+    let w = disp.width as usize;
+    // Строка состояния дисплея.
+    let state = match app.status.state {
+        PlayState::Playing => "PLAY",
+        PlayState::Paused => "PAUSE",
+        PlayState::Stopped => "STOP",
+    };
+    let tn = track
+        .as_ref()
+        .map(|t| format!("TRK {:02}", t.track_no))
+        .unwrap_or_else(|| "TRK --".into());
+    let mode = if app.settings.output_mode == OutputMode::Direct {
+        "DIRECT"
+    } else {
+        "DSP"
+    };
+    let head = format!(
+        " {state:<6}{tn}  {mode}{}",
+        if app.settings.eq.enabled && mode == "DSP" {
+            "  EQ"
+        } else {
+            ""
+        }
+    );
+    f.render_widget(Paragraph::new(format!("{head:<w$}")).style(lcd), rows[0]);
+    // Сегментный таймер.
+    f.render_widget(Block::default().style(Style::default().bg(t.panel)), rows[1]);
+    let pos = app.engine.position();
+    let secs = if pos.is_finite() { pos.max(0.0) as u64 } else { 0 };
+    let time = format!("{:02}:{:02}", (secs / 60).min(99), secs % 60);
+    let tw = draw_segment_time(
+        f.buffer_mut(),
+        rows[1].x + 1,
+        rows[1].y,
+        &time,
+        lcd.bold(),
+        Style::default().fg(t.faint).bg(t.panel),
+    );
+    let dur = app.status.duration.unwrap_or(0.0);
+    let rest = format!("/ {}", fmt_time(dur));
+    if (tw as usize + rest.len() + 3) < w {
+        f.buffer_mut().set_string(
+            rows[1].x + tw + 2,
+            rows[1].y + 2,
+            &rest,
+            Style::default().fg(t.dim).bg(t.panel),
+        );
+    }
+    // Бегущая строка в верхнем регистре, моноширинно.
+    let title = track
+        .as_ref()
+        .map(|tr| {
+            format!(
+                "{} — {}",
+                if tr.artist.is_empty() {
+                    app.unknown_artist()
+                } else {
+                    tr.artist.clone()
+                },
+                tr.title
+            )
+        })
+        .unwrap_or_else(|| app.t("nothing_playing").to_string())
+        .to_uppercase();
+    f.render_widget(
+        Paragraph::new(format!(" {:<w$}", truncate(&title, w.saturating_sub(2)))).style(lcd),
+        rows[2],
+    );
+    let fmt = track
+        .as_ref()
+        .map(|tr| {
+            format!(
+                " {} {}BIT {:.1}KHZ {}CH",
+                tr.codec.to_uppercase(),
+                tr.bits,
+                tr.sample_rate as f32 / 1000.0,
+                tr.channels
+            )
+        })
+        .unwrap_or_default();
+    f.render_widget(
+        Paragraph::new(format!("{fmt:<w$}")).style(Style::default().fg(t.dim).bg(t.panel)),
+        rows[3],
+    );
+    f.render_widget(Paragraph::new(vu_line("L", app.meter_l, disp.width, &t)), rows[5]);
+    f.render_widget(Paragraph::new(vu_line("R", app.meter_r, disp.width, &t)), rows[6]);
+    let _ = playing;
+    spectrum(f, app, rows[7]);
+}
+
+fn state_icon(s: PlayState) -> &'static str {
+    match s {
+        PlayState::Playing => "▶",
+        PlayState::Paused => "⏸",
+        PlayState::Stopped => "■",
+    }
+}
+
+pub fn source_line(app: &App) -> String {
+    match &app.status.source {
+        Some(s) => {
+            // Некоторые декодеры (ALAC) не сообщают разрядность — берём её из метаданных файла.
+            let bits = s
+                .bits_per_sample
+                .or_else(|| app.current_track().map(|t| t.bits).filter(|b| *b > 0))
+                .map(|b| format!("{b} {} · ", app.t("bit")))
+                .unwrap_or_default();
+            format!(
+                "{} {}{} Hz · {} {}",
+                s.codec,
+                bits,
+                s.sample_rate,
+                s.channels,
+                app.t("ch")
+            )
+        }
+        None => "—".into(),
+    }
+}
+
+pub fn output_line(app: &App) -> String {
+    match &app.status.output {
+        Some(o) => {
+            let rs = match o.resampled_from {
+                Some(from) => format!(" · {} {from}→{}", app.t("resampler"), o.sample_rate),
+                None => String::new(),
+            };
+            format!(
+                "{} Hz · {} · {} {} · {}{rs}",
+                o.sample_rate,
+                o.sample_format,
+                o.channels,
+                app.t("ch"),
+                o.device_name
+            )
+        }
+        None => app.t("no_output").into(),
+    }
+}
+
+fn draw_transport(f: &mut Frame, app: &mut App, area: Rect) {
+    let b = block(app.t("transport"));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)]).split(inner);
+    let st = app.status.clone();
+    let title = match app.current_track() {
+        Some(t) => format!(
+            "{} — {}",
+            t.title,
+            if t.artist.is_empty() {
+                app.unknown_artist()
+            } else {
+                t.artist.clone()
+            }
+        ),
+        None => st
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| app.t("nothing_playing").into()),
+    };
+    let mode = if app.settings.output_mode == OutputMode::Direct {
+        "Direct"
+    } else {
+        "DSP"
+    };
+    let vol = if app.settings.output_mode == OutputMode::Direct {
+        format!("{} —", app.t("vol"))
+    } else {
+        format!("{} {:>3}%", app.t("vol"), (app.settings.volume * 100.0).round())
+    };
+    let repeat = match app.repeat {
+        Repeat::Off => "⟳ off",
+        Repeat::All => "⟳ all",
+        Repeat::One => "⟳ one",
+    };
+    let right = format!(
+        "{}{}  {}  {}  {}",
+        if app.shuffle { "⇄ shuffle  " } else { "" },
+        repeat,
+        vol,
+        mode,
+        if app.settings.eq.enabled && mode == "DSP" {
+            "EQ"
+        } else {
+            ""
+        }
+    );
+    let lw = (rows[0].width as usize).saturating_sub(right.width() + 3);
+    let left = format!("{} {}", state_icon(st.state), truncate(&title, lw));
+    let pad = (rows[0].width as usize).saturating_sub(left.width() + right.width());
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(left, Style::default().bold()),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(right, Style::default().fg(th().accent)),
+        ])),
+        rows[0],
+    );
+    let pos = app.engine.position();
+    let dur = st.duration.unwrap_or(0.0);
+    let ratio = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+    let clip = app.clip_until.is_some_and(|t| Instant::now() < t);
+    f.render_widget(
+        Gauge::default()
+            .ratio(ratio)
+            .label(format!(
+                "{} / {}{}",
+                fmt_time(pos),
+                fmt_time(dur),
+                if clip { "  CLIP" } else { "" }
+            ))
+            .gauge_style(
+                Style::default()
+                    .fg(if clip { Color::Red } else { th().accent })
+                    .bg(th().faint),
+            ),
+        rows[1],
+    );
+    let q = format!(
+        "{} {}  │  {} {}{}",
+        app.t("src"),
+        source_line(app),
+        app.t("out"),
+        output_line(app),
+        if app.settings.replaygain != ReplayGainMode::Off && app.settings.output_mode == OutputMode::Dsp {
+            format!("  │  RG {:+.1} dB", app.rg_applied_db)
+        } else {
+            String::new()
+        }
+    );
+    f.render_widget(
+        Paragraph::new(truncate(&q, rows[2].width as usize)).style(Style::default().fg(th().dim)),
+        rows[2],
+    );
+}
+
+fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    let text = if let Some(m) = app.current_message() {
+        Span::styled(m.to_string(), Style::default().fg(th().warn))
+    } else if let Some(p) = &app.scan_progress {
+        Span::styled(p.clone(), Style::default().fg(th().accent))
+    } else {
+        Span::styled(app.t("hint_main"), Style::default().fg(th().dim))
+    };
+    f.render_widget(Paragraph::new(Line::from(text)), area);
+    let _ = truncate;
+}
+
+// ---------------------------------------------------------------- обложка и спектр
+
+pub struct SpectrumWidget<'a> {
+    pub bars: &'a [f32],
+    pub peaks: Option<&'a [f32]>,
+}
+
+const EIGHTHS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+fn bar_color(level: f32) -> Color {
+    if level > 0.85 {
+        Color::Red
+    } else if level > 0.65 {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+impl Widget for SpectrumWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let n = self.bars.len();
+        if n == 0 || area.width == 0 || area.height == 0 {
+            return;
+        }
+        let bw = (area.width as usize / n).max(1);
+        let gap = if bw >= 3 { 1 } else { 0 };
+        let total = (bw * n).min(area.width as usize);
+        let x0 = area.x + ((area.width as usize - total) / 2) as u16;
+        let h = area.height as f32;
+        for (i, &v) in self.bars.iter().enumerate() {
+            let x = x0 as usize + i * bw;
+            if x + bw - gap > (area.x + area.width) as usize {
+                break;
+            }
+            let units = (v.clamp(0.0, 1.0) * h * 8.0).round() as i32;
+            for row in 0..area.height {
+                let y = area.y + area.height - 1 - row;
+                let rem = units - row as i32 * 8;
+                let sym = EIGHTHS[rem.clamp(0, 8) as usize];
+                let level = (row as f32 + 1.0) / h;
+                for dx in 0..(bw - gap) {
+                    if let Some(cell) = buf.cell_mut(((x + dx) as u16, y)) {
+                        cell.set_symbol(sym).set_fg(bar_color(level));
+                    }
+                }
+            }
+            if let Some(peaks) = self.peaks {
+                let p = peaks.get(i).copied().unwrap_or(0.0);
+                let row = ((p * h).ceil() as u16).clamp(1, area.height) - 1;
+                let y = area.y + area.height - 1 - row;
+                if p > 0.02 {
+                    for dx in 0..(bw - gap) {
+                        if let Some(cell) = buf.cell_mut(((x + dx) as u16, y))
+                            && cell.symbol() == " "
+                        {
+                            cell.set_symbol("▔").set_fg(Color::Gray);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- компактный и деморежим
+
+fn draw_mini(f: &mut Frame, app: &mut App, area: Rect, demo: bool) {
+    let t = app.demo_t0.elapsed().as_secs_f64();
+    let bars: Vec<f32> = if demo {
+        visual::demo_bars(
+            t,
+            app.settings.visual.bands.min(area.width as usize / 2).max(4),
+            app.settings.visual.reduce_motion,
+        )
+    } else {
+        app.update_visual();
+        app.analyzer.bars.clone()
+    };
+    let peaks = app.analyzer.peaks().to_vec();
+    let (title, time) = if demo {
+        (app.t("demo_title").to_string(), app.t("demo_note").to_string())
+    } else {
+        let title = app
+            .current_track()
+            .map(|t| t.title.clone())
+            .or_else(|| {
+                app.status
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| app.t("nothing_playing").into());
+        let time = format!(
+            "{} {} / {}",
+            state_icon(app.status.state),
+            fmt_time(app.engine.position()),
+            fmt_time(app.status.duration.unwrap_or(0.0))
+        );
+        (title, time)
+    };
+    // Текстовый резерв для очень маленького окна.
+    if area.width < 24 || area.height < 5 {
+        let line = if demo {
+            format!("[{}] {}", app.t("demo_short"), truncate(&title, area.width as usize))
+        } else {
+            format!("{} {}", time, title)
+        };
+        let lines: Vec<Line> = vec![Line::from(truncate(&line, area.width as usize))];
+        f.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+    let b = if demo {
+        block(app.t("demo_short")).border_style(Style::default().fg(Color::Magenta))
+    } else {
+        block("XX Player")
+    };
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).split(inner);
+    let w = inner.width as usize;
+    let title_style = if demo {
+        Style::default().fg(Color::Magenta).bold()
+    } else {
+        Style::default().bold()
+    };
+    f.render_widget(Paragraph::new(Span::styled(truncate(&title, w), title_style)), rows[0]);
+    f.render_widget(
+        Paragraph::new(Span::styled(truncate(&time, w), Style::default().fg(th().dim))),
+        rows[1],
+    );
+    SpectrumWidget {
+        bars: &bars,
+        peaks: if demo { None } else { Some(&peaks) },
+    }
+    .render(rows[2], f.buffer_mut());
+}
+
+// ---------------------------------------------------------------- EQ
+
+fn draw_eq(f: &mut Frame, app: &mut App, area: Rect) {
+    let fs = app.dsp_rate();
+    let eqs = app.settings.eq.clone();
+    let direct = app.settings.output_mode == OutputMode::Direct;
+    let title = format!(
+        "{} — {}{}",
+        app.t("equalizer"),
+        app.preset_label(&eqs.preset),
+        if !eqs.enabled {
+            format!(" [{}]", app.t("bypass"))
+        } else {
+            String::new()
+        }
+    );
+    let b = block(&title);
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    if inner.height < 8 || inner.width < 40 {
+        f.render_widget(Paragraph::new(app.t("too_small")).wrap(Wrap { trim: true }), inner);
+        return;
+    }
+    let curve_h = if inner.height > 26 {
+        8
+    } else if inner.height > 20 {
+        5
+    } else {
+        0
+    };
+    let rows = Layout::vertical([
+        Constraint::Min(6),
+        Constraint::Length(curve_h),
+        Constraint::Length(4),
+        Constraint::Length(2),
+    ])
+    .split(inner);
+
+    // Ползунки полос.
+    let sliders = rows[0];
+    let col_w = (sliders.width / BAND_COUNT as u16).max(4);
+    let bar_rows = sliders.height.saturating_sub(2);
+    let mid = bar_rows / 2;
+    for i in 0..BAND_COUNT {
+        let x = sliders.x + i as u16 * col_w;
+        if x + col_w > sliders.x + sliders.width + 1 {
+            break;
+        }
+        let active = eq::band_active(i, fs);
+        let g = eqs.gains_db[i];
+        let sel = i == app.eq_sel;
+        let color = if !active || !eqs.enabled || direct {
+            th().dim
+        } else if sel {
+            th().accent
+        } else {
+            Color::Green
+        };
+        let units = ((g.abs() / GAIN_MAX_DB) * mid as f32).round() as u16;
+        let cx = x + col_w / 2;
+        for r in 0..bar_rows {
+            let y = sliders.y + r;
+            let filled = if g >= 0.0 {
+                r < mid && r >= mid - units.min(mid)
+            } else {
+                r > mid && r <= mid + units.min(bar_rows - mid - 1)
+            };
+            let sym = if r == mid {
+                "─"
+            } else if filled {
+                "█"
+            } else {
+                "│"
+            };
+            let style = if filled || r == mid {
+                Style::default().fg(color)
+            } else {
+                Style::default().fg(th().faint)
+            };
+            if let Some(c) = f.buffer_mut().cell_mut((cx, y)) {
+                c.set_symbol(sym).set_style(style);
+            }
+        }
+        let val = if active { format!("{:+.1}", g) } else { "—".into() };
+        let hz = if BAND_HZ[i] >= 1000 {
+            format!("{}k", BAND_HZ[i] / 1000)
+        } else {
+            BAND_HZ[i].to_string()
+        };
+        let st = if sel { th().badge() } else { Style::default().fg(color) };
+        let vx = cx.saturating_sub(val.width() as u16 / 2);
+        f.buffer_mut().set_string(vx, sliders.y + bar_rows, &val, st);
+        let hx = cx.saturating_sub(hz.width() as u16 / 2);
+        f.buffer_mut().set_string(
+            hx,
+            sliders.y + bar_rows + 1,
+            &hz,
+            Style::default().fg(if active { Color::Gray } else { th().dim }),
+        );
+    }
+
+    // Кривая АЧХ.
+    if curve_h > 0 {
+        let gains = eqs.gains_db;
+        let hi = (fs as f64 * 0.49).min(20_000.0);
+        let pts: Vec<(f64, f64)> = (0..200)
+            .map(|k| {
+                let fr = 20.0 * (hi / 20.0f64).powf(k as f64 / 199.0);
+                let db = if eqs.enabled {
+                    eq::cascade_response_db(&gains, fs, fr)
+                } else {
+                    0.0
+                };
+                (fr.log10(), db.clamp(-15.0, 15.0))
+            })
+            .collect();
+        let canvas = Canvas::default()
+            .block(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .title(Span::styled(app.t("curve"), Style::default().fg(th().dim))),
+            )
+            .marker(Marker::Braille)
+            .x_bounds([20f64.log10(), 20_000f64.log10()])
+            .y_bounds([-15.0, 15.0])
+            .paint(move |ctx| {
+                ctx.draw(&CLine {
+                    x1: 20f64.log10(),
+                    y1: 0.0,
+                    x2: 20_000f64.log10(),
+                    y2: 0.0,
+                    color: th().faint,
+                });
+                ctx.draw(&Points {
+                    coords: &pts,
+                    color: th().accent,
+                });
+            });
+        f.render_widget(canvas, rows[1]);
+    }
+
+    // Предусиление, метры, клиппинг.
+    let clip = app.clip_until.is_some_and(|t| Instant::now() < t);
+    let lim = app.shared.limiter_gr_db.load();
+    let info = vec![
+        Line::from(vec![
+            Span::styled(format!("{}: ", app.t("preamp")), Style::default().fg(th().dim)),
+            Span::raw(format!("{:+.1} dB", eqs.preamp_db)),
+            Span::styled(format!("   {}: ", app.t("auto_preamp")), Style::default().fg(th().dim)),
+            Span::raw(if eqs.auto_preamp {
+                format!("{:+.1} dB", app.auto_preamp_db)
+            } else {
+                app.t("off").into()
+            }),
+            Span::styled("   RG: ", Style::default().fg(th().dim)),
+            Span::raw(format!("{:+.1} dB", app.rg_applied_db)),
+            Span::styled(format!("   {}: ", app.t("total_gain")), Style::default().fg(th().dim)),
+            Span::styled(
+                if direct {
+                    app.t("bypassed_direct").to_string()
+                } else {
+                    format!("{:+.1} dB", app.total_gain_db)
+                },
+                Style::default().bold(),
+            ),
+        ]),
+        meter_line(app.t("meter_pre"), app.meter_pre, inner.width),
+        meter_line(app.t("meter_post"), app.meter_post, inner.width),
+        Line::from(vec![
+            if clip {
+                Span::styled(" CLIP ", Style::default().fg(Color::White).bg(Color::Red).bold())
+            } else {
+                Span::styled(" clip ", Style::default().fg(th().dim))
+            },
+            Span::raw("  "),
+            Span::styled(
+                if app.settings.limiter && !direct {
+                    format!("{}: −{:.1} dB", app.t("limiter"), lim)
+                } else {
+                    format!("{}: {}", app.t("limiter"), app.t("off"))
+                },
+                Style::default().fg(if lim > 0.1 { Color::Yellow } else { th().dim }),
+            ),
+            Span::raw("  "),
+            Span::styled(format!("DSP {} Hz", fs), Style::default().fg(th().dim)),
+            Span::raw("  "),
+            Span::styled(
+                if direct {
+                    app.t("direct_eq_note").to_string()
+                } else {
+                    app.eq_disabled_reason(app.eq_sel).unwrap_or_default()
+                },
+                Style::default().fg(th().warn),
+            ),
+        ]),
+    ];
+    f.render_widget(Paragraph::new(info), rows[2]);
+    f.render_widget(
+        Paragraph::new(app.t("hint_eq"))
+            .style(Style::default().fg(th().dim))
+            .wrap(Wrap { trim: true }),
+        rows[3],
+    );
+}
+
+fn meter_line(label: &str, peak: f32, width: u16) -> Line<'static> {
+    let db = if peak <= 1e-6 { -90.0 } else { 20.0 * peak.log10() };
+    let w = (width as usize).saturating_sub(24).max(10);
+    let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let n = (frac * w as f32).round() as usize;
+    let color = if db > -0.1 {
+        Color::Red
+    } else if db > -6.0 {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
+    Line::from(vec![
+        Span::styled(format!("{label:<8}"), Style::default().fg(th().dim)),
+        Span::styled("■".repeat(n), Style::default().fg(color)),
+        Span::styled("·".repeat(w - n), Style::default().fg(th().faint)),
+        Span::raw(if db < -89.0 {
+            "   -∞ dB".to_string()
+        } else {
+            format!(" {db:>5.1} dB")
+        }),
+    ])
+}
+
+// ---------------------------------------------------------------- настройки и прочие экраны
+
+fn setting_value(app: &App, item: SettingItem) -> String {
+    let s = &app.settings;
+    let on_off = |b: bool| if b { app.t("on") } else { app.t("off") }.to_string();
+    let enter = "Enter →".to_string();
+    match item {
+        SettingItem::Language => if s.language == Lang::Ru {
+            "Русский"
+        } else {
+            "English"
+        }
+        .into(),
+        SettingItem::Volume => format!("{:.0}%", s.volume * 100.0),
+        SettingItem::Device => {
+            let name = if app.device_sel == 0 {
+                app.t("default_device").to_string()
+            } else {
+                app.devices
+                    .get(app.device_sel - 1)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default()
+            };
+            let cur = match &s.device {
+                None => app.t("default_device").to_string(),
+                Some(id) => app
+                    .devices
+                    .iter()
+                    .find(|d| d.id == *id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or(id.clone()),
+            };
+            if name == cur {
+                name
+            } else {
+                format!("{name}  ({}: {cur}, Enter)", app.t("current"))
+            }
+        }
+        SettingItem::Mode => match s.output_mode {
+            OutputMode::Dsp => "DSP".into(),
+            OutputMode::Direct => "Direct".into(),
+        },
+        SettingItem::ReplayGain => match s.replaygain {
+            ReplayGainMode::Off => app.t("off").into(),
+            ReplayGainMode::Track => format!("{} ({:+.1} dB)", app.t("rg_track"), app.rg_applied_db),
+            ReplayGainMode::Album => format!("{} ({:+.1} dB)", app.t("rg_album"), app.rg_applied_db),
+        },
+        SettingItem::Limiter => on_off(s.limiter),
+        SettingItem::AutoPreamp => on_off(s.eq.auto_preamp),
+        SettingItem::Filter => filter_label(app).into(),
+        SettingItem::AutoScan => on_off(s.library.auto_scan),
+        SettingItem::ImportDir => app
+            .import_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| app.t("not_set").into()),
+        SettingItem::Color => app
+            .t(match s.appearance.color {
+                ColorScheme::Cyan => "color_cyan",
+                ColorScheme::Green => "color_green",
+                ColorScheme::Black => "color_black",
+            })
+            .into(),
+        SettingItem::Layout => app
+            .t(match s.appearance.layout {
+                LayoutStyle::Vinyl => "layout_vinyl",
+                LayoutStyle::Hifi => "layout_hifi",
+                LayoutStyle::Minimal => "layout_minimal",
+            })
+            .into(),
+        SettingItem::Images => {
+            let b = backend(app).label();
+            match s.appearance.images {
+                ImageMode::Auto => format!("{} ({b})", app.t("auto")),
+                ImageMode::Kitty => "Kitty".into(),
+                ImageMode::Sixel => "Sixel".into(),
+                ImageMode::Iterm2 => "iTerm2".into(),
+                ImageMode::Halfblocks => app.t("img_halfblocks").into(),
+                ImageMode::Text => app.t("img_text").into(),
+                ImageMode::Off => app.t("off").into(),
+            }
+        }
+        SettingItem::VinylMotion => {
+            let m = app.t(match s.appearance.vinyl_motion {
+                VinylMotion::Auto => "motion_auto",
+                VinylMotion::Frames => "motion_frames",
+                VinylMotion::Static => "motion_static",
+            });
+            let n = app.art.vinyl_frame_count();
+            if n > 0 {
+                format!("{m} · {n} × {:.1} MB", app.art.vinyl_memory() as f64 / 1048576.0)
+            } else {
+                m.into()
+            }
+        }
+        SettingItem::Bands => s.visual.bands.to_string(),
+        SettingItem::Fps => format!("{} fps", s.visual.fps),
+        SettingItem::ReduceMotion => on_off(s.visual.reduce_motion),
+        SettingItem::Startup => match s.startup_mode {
+            StartupMode::Normal => app.t("startup_normal").into(),
+            StartupMode::Mini => app.t("startup_mini").into(),
+        },
+        SettingItem::Folders => format!("{} →", app.roots.len()),
+        SettingItem::CoversOnline => {
+            if s.covers.online && !s.network.enabled {
+                format!("{} ({})", app.t("on"), app.t("network_off"))
+            } else {
+                on_off(s.covers.online)
+            }
+        }
+        SettingItem::CoverChoose => {
+            let n = app.cover.as_ref().map(|c| c.candidates.len()).unwrap_or(0);
+            format!("{n} {}  Enter →", app.t("variants"))
+        }
+        SettingItem::CacheLimit => format!("{} MB", s.covers.cache_limit_mb),
+        SettingItem::CacheClear => format!("{:.1} MB  Enter →", app.covers.cache_size() as f64 / 1048576.0),
+        SettingItem::Network => on_off(s.network.enabled),
+        SettingItem::Contact => {
+            if s.network.contact.trim().is_empty() {
+                format!("{} ({})", app.t("default"), crate::net::DEFAULT_CONTACT)
+            } else {
+                s.network.contact.clone()
+            }
+        }
+        SettingItem::Country => s.network.country.clone(),
+        SettingItem::OnlyConfirmed => on_off(s.network.only_confirmed_flac),
+        SettingItem::ProviderToggle(p) => {
+            let t = &s.network.providers;
+            let v = match p {
+                Provider::MusicBrainz => t.musicbrainz,
+                Provider::Qobuz => t.qobuz,
+                Provider::Bandcamp => t.bandcamp,
+                Provider::HdTracks => t.hdtracks,
+                Provider::NativeDsd => t.nativedsd,
+                Provider::Jamendo => t.jamendo,
+            };
+            if p == Provider::Jamendo && v && crate::net::jamendo::client_id(&s.network.jamendo_client_id).is_none() {
+                format!("{} ({})", app.t("on"), app.t("needs_key"))
+            } else {
+                on_off(v)
+            }
+        }
+        SettingItem::JamendoKey => {
+            if !s.network.jamendo_client_id.trim().is_empty() {
+                app.t("key_set").into()
+            } else if std::env::var("JAMENDO_CLIENT_ID").is_ok() {
+                "JAMENDO_CLIENT_ID".into()
+            } else {
+                app.t("not_set").into()
+            }
+        }
+        SettingItem::Hotkey(a) => {
+            if app.hotkey_capture == Some(a) {
+                app.t("press_key").into()
+            } else {
+                app.keymap.spec(a).format()
+            }
+        }
+        SettingItem::ResetAll if app.confirm_reset => app.t("reset_confirm_short").into(),
+        SettingItem::Rescan
+        | SettingItem::ImportM3u
+        | SettingItem::Demo
+        | SettingItem::EqScreen
+        | SettingItem::CoverFile
+        | SettingItem::CoverPlaceholder
+        | SettingItem::ResetHotkeys
+        | SettingItem::ResetAll => enter,
+    }
+}
+
+fn setting_label(app: &App, item: SettingItem) -> String {
+    let key = match item {
+        SettingItem::Language => "set_language",
+        SettingItem::Volume => "set_volume",
+        SettingItem::Device => "set_device",
+        SettingItem::Mode => "set_mode",
+        SettingItem::ReplayGain => "set_replaygain",
+        SettingItem::Limiter => "set_limiter",
+        SettingItem::AutoPreamp => "auto_preamp",
+        SettingItem::EqScreen => "equalizer",
+        SettingItem::Filter => "set_filter",
+        SettingItem::AutoScan => "set_auto_scan",
+        SettingItem::ImportDir => "set_import_dir",
+        SettingItem::Bands => "set_bands",
+        SettingItem::Fps => "set_fps",
+        SettingItem::ReduceMotion => "set_reduce_motion",
+        SettingItem::Startup => "set_startup",
+        SettingItem::Folders => "set_folders",
+        SettingItem::Rescan => "set_rescan",
+        SettingItem::ImportM3u => "set_import",
+        SettingItem::Demo => "set_demo",
+        SettingItem::Color => "set_color",
+        SettingItem::Layout => "set_layout",
+        SettingItem::Images => "set_images",
+        SettingItem::VinylMotion => "set_vinyl_motion",
+        SettingItem::CoversOnline => "set_covers_online",
+        SettingItem::CoverChoose => "more_cover_choose",
+        SettingItem::CoverFile => "more_cover_file",
+        SettingItem::CoverPlaceholder => "more_cover_placeholder",
+        SettingItem::CacheLimit => "set_cache_limit",
+        SettingItem::CacheClear => "set_cache_clear",
+        SettingItem::Network => "set_network",
+        SettingItem::Contact => "set_contact",
+        SettingItem::Country => "set_country",
+        SettingItem::OnlyConfirmed => "filter_confirmed",
+        SettingItem::JamendoKey => "set_jamendo_key",
+        SettingItem::ResetHotkeys => "set_reset_hotkeys",
+        SettingItem::ResetAll => "set_reset_all",
+        SettingItem::ProviderToggle(p) => {
+            return match p {
+                Provider::MusicBrainz => "MusicBrainz",
+                Provider::Qobuz => "Qobuz",
+                Provider::Bandcamp => "Bandcamp",
+                Provider::HdTracks => "HDtracks",
+                Provider::NativeDsd => "NativeDSD",
+                Provider::Jamendo => "Jamendo",
+            }
+            .to_string();
+        }
+        SettingItem::Hotkey(a) => return app.t(&format!("act_{}", a.id())).to_string(),
+    };
+    app.t(key).to_string()
+}
+
+fn setting_note(app: &App, item: SettingItem) -> &'static str {
+    match item {
+        SettingItem::Mode => app.t("note_direct"),
+        SettingItem::Device => app.t("note_device"),
+        SettingItem::ReplayGain => app.t("note_rg"),
+        SettingItem::Demo => app.t("note_demo"),
+        SettingItem::Images => app.t("note_images"),
+        SettingItem::VinylMotion => app.t("note_vinyl_motion"),
+        SettingItem::CoversOnline | SettingItem::Network => app.t("note_network"),
+        SettingItem::Contact => app.t("note_contact"),
+        SettingItem::JamendoKey | SettingItem::ProviderToggle(Provider::Jamendo) => app.t("note_jamendo"),
+        SettingItem::ProviderToggle(_) | SettingItem::OnlyConfirmed | SettingItem::Country => app.t("note_providers"),
+        SettingItem::Hotkey(_) => {
+            if app.hotkey_capture.is_some() {
+                app.t("note_hotkey_capture")
+            } else {
+                app.t("note_hotkey")
+            }
+        }
+        SettingItem::ResetAll => app.t("note_reset"),
+        _ => app.t("hint_settings"),
+    }
+}
+
+fn draw_settings(f: &mut Frame, app: &mut App, area: Rect) {
+    let t = th();
+    let rows_l = Layout::vertical([Constraint::Min(5), Constraint::Length(4)]).split(area);
+    let w = rows_l[0].width.saturating_sub(4) as usize;
+    let items_flat = settings_items();
+    let sel_item = app.settings_sel.min(items_flat.len() - 1);
+    let mut list = Vec::new();
+    let mut sel_row = 0;
+    let mut idx = 0;
+    for r in settings_rows() {
+        match r {
+            Row::Header(sec) => {
+                list.push(ListItem::new(Line::from(Span::styled(
+                    format!("── {} ", app.t(sec.key())),
+                    Style::default().fg(t.accent).bold(),
+                ))));
+            }
+            Row::Item(it) => {
+                if idx == sel_item {
+                    sel_row = list.len();
+                }
+                idx += 1;
+                let label = setting_label(app, it);
+                let val = setting_value(app, it);
+                let lw = 30usize.min(w / 2);
+                let v = truncate(&val, w.saturating_sub(lw + 6));
+                // Конфликт клавиш подсвечивается (на случай ручной правки settings.toml).
+                let st = if matches!(it, SettingItem::Hotkey(a) if app.keymap.conflict(a, &app.keymap.spec(a)).is_some())
+                {
+                    Style::default().fg(t.err)
+                } else {
+                    Style::default().fg(t.accent)
+                };
+                list.push(ListItem::new(Line::from(vec![
+                    Span::styled(format!("  {:<lw$}", truncate(&label, lw)), Style::default().fg(t.fg)),
+                    Span::styled(format!("‹ {v} ›"), st),
+                ])));
+            }
+        }
+    }
+    let mut state = ListState::default().with_selected(Some(sel_row));
+    f.render_stateful_widget(
+        List::new(list)
+            .block(block(app.t("settings")))
+            .highlight_style(t.sel())
+            .highlight_symbol("›"),
+        rows_l[0],
+        &mut state,
+    );
+    let item = items_flat[sel_item];
+    let lines = vec![
+        Line::from(Span::styled(setting_note(app, item), Style::default().fg(t.warn))),
+        Line::from(Span::styled(
+            app.current_message().map(|m| m.to_string()).unwrap_or_else(|| {
+                format!(
+                    "{} {}  │  {} {}",
+                    app.t("src"),
+                    source_line(app),
+                    app.t("out"),
+                    output_line(app)
+                )
+            }),
+            Style::default().fg(t.dim),
+        )),
+    ];
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .block(Block::default().borders(Borders::TOP)),
+        rows_l[1],
+    );
+}
+
+fn draw_help(f: &mut Frame, app: &App, area: Rect) {
+    let t = th();
+    let nav: &[(&str, &str)] = &[
+        ("↑ ↓ PgUp PgDn", "help_nav"),
+        ("Enter / →", "help_enter"),
+        ("← Backspace Esc", "help_back"),
+        ("Tab", "help_tab"),
+    ];
+    let mut lines: Vec<Line> = nav
+        .iter()
+        .map(|(k, d)| {
+            Line::from(vec![
+                Span::styled(format!("{k:<18}"), Style::default().fg(t.accent)),
+                Span::raw(app.t(d)),
+            ])
+        })
+        .collect();
+    for a in crate::ui::hotkeys::ACTIONS {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<18}", app.keymap.spec(*a).format()),
+                Style::default().fg(t.accent),
+            ),
+            Span::raw(app.t(&format!("act_{}", a.id()))),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(app.t("log"), Style::default().bold())));
+    let room = (area.height as usize).saturating_sub(lines.len() + 3);
+    for l in app.log.iter().rev().take(room).collect::<Vec<_>>().into_iter().rev() {
+        lines.push(Line::from(Span::styled(l.clone(), Style::default().fg(t.dim))));
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block(app.t("help")))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_add_root(f: &mut Frame, app: &App, area: Rect, first_run: bool) {
+    let opts = [
+        app.t("opt_enter_path"),
+        app.t("opt_browse"),
+        app.t("opt_create"),
+        app.t("opt_skip"),
+    ];
+    debug_assert_eq!(opts.len(), ADD_ROOT_OPTIONS);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            if first_run {
+                app.t("welcome")
+            } else {
+                app.t("add_folder")
+            },
+            Style::default().bold().fg(th().accent),
+        )),
+        Line::from(""),
+        Line::from(app.t("welcome_text")),
+        Line::from(""),
+    ];
+    for (i, o) in opts.iter().enumerate() {
+        let sel = i == app.add_root_sel;
+        let num = if i < 3 { format!("{}. ", i + 1) } else { "   ".into() };
+        lines.push(Line::from(Span::styled(
+            format!("{} {num}{o}", if sel { "›" } else { " " }),
+            if sel { th().badge() } else { Style::default() },
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.t("hint_add_root"),
+        Style::default().fg(th().dim),
+    )));
+    let r = centered(area, 72, 16);
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block("XX Player"))
+            .wrap(Wrap { trim: true }),
+        r,
+    );
+    if let Some(m) = app.current_message() {
+        let s = Rect {
+            y: area.y + area.height.saturating_sub(1),
+            height: 1,
+            ..area
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(m.to_string(), Style::default().fg(th().warn))),
+            s,
+        );
+    }
+}
+
+fn draw_browse(f: &mut Frame, app: &App, area: Rect) {
+    let Some(b) = &app.browse else { return };
+    let mut items = vec![
+        ListItem::new(Span::styled(
+            format!("✓ {}", app.t("choose_this_folder")),
+            Style::default().fg(Color::Green),
+        )),
+        ListItem::new(".."),
+    ];
+    for e in &b.entries {
+        items.push(ListItem::new(format!(
+            "{}/",
+            e.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        )));
+    }
+    let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
+    let mut st = ListState::default().with_selected(Some(b.sel));
+    f.render_stateful_widget(
+        List::new(items)
+            .block(block(&truncate(
+                &b.dir.to_string_lossy(),
+                area.width.saturating_sub(6) as usize,
+            )))
+            .highlight_style(th().sel())
+            .highlight_symbol("› "),
+        rows[0],
+        &mut st,
+    );
+    f.render_widget(
+        Paragraph::new(app.t("hint_browse")).style(Style::default().fg(th().dim)),
+        rows[1],
+    );
+}
+
+fn draw_roots(f: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
+    let mut items: Vec<ListItem> = app
+        .roots
+        .iter()
+        .map(|r| {
+            let n = app.tracks.iter().filter(|t| t.root_id == r.id).count();
+            let ok = r.path.is_dir();
+            ListItem::new(Line::from(vec![
+                Span::raw(r.path.to_string_lossy().into_owned()),
+                Span::styled(format!("  ({n})"), Style::default().fg(th().dim)),
+                if ok {
+                    Span::raw("")
+                } else {
+                    Span::styled(format!("  {}", app.t("unavailable")), Style::default().fg(Color::Red))
+                },
+            ]))
+        })
+        .collect();
+    if items.is_empty() {
+        items.push(ListItem::new(Span::styled(
+            app.t("no_roots"),
+            Style::default().fg(th().dim),
+        )));
+    }
+    let mut st = ListState::default().with_selected(Some(app.roots_sel));
+    f.render_stateful_widget(
+        List::new(items)
+            .block(block(app.t("music_folders")))
+            .highlight_style(th().sel())
+            .highlight_symbol("› "),
+        rows[0],
+        &mut st,
+    );
+    let msg = app
+        .current_message()
+        .map(|s| s.to_string())
+        .or(app.scan_progress.clone())
+        .unwrap_or_else(|| app.t("hint_roots").into());
+    f.render_widget(Paragraph::new(msg).style(Style::default().fg(th().dim)), rows[1]);
+}
+
+// ---------------------------------------------------------------- оверлеи
+
+fn draw_search(f: &mut Frame, app: &App, area: Rect) {
+    let Some(s) = &app.search else { return };
+    let r = Rect {
+        x: area.x + area.width / 10,
+        y: area.y + 1,
+        width: area.width - area.width / 5,
+        height: area.height.saturating_sub(2).min(24),
+    };
+    f.render_widget(Clear, r);
+    let b = block(app.t("search"));
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).split(inner);
+    draw_input_line(f, &s.input, rows[0], "/ ");
+    f.render_widget(
+        Paragraph::new(app.t("hint_search")).style(Style::default().fg(th().dim)),
+        rows[1],
+    );
+    let items: Vec<ListItem> = s
+        .hits
+        .iter()
+        .map(|h| {
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:<10}", app.t(h.kind_label)), Style::default().fg(th().dim)),
+                Span::raw(truncate(&h.label, rows[2].width.saturating_sub(14) as usize)),
+            ]))
+        })
+        .collect();
+    let mut st = ListState::default().with_selected(if s.hits.is_empty() { None } else { Some(s.sel) });
+    f.render_stateful_widget(
+        List::new(items).highlight_style(th().sel()).highlight_symbol("› "),
+        rows[2],
+        &mut st,
+    );
+}
+
+pub fn draw_input_line(f: &mut Frame, input: &crate::ui::input::TextInput, area: Rect, prefix: &str) {
+    let before: String = input.text.chars().take(input.cursor).collect();
+    let max = area.width.saturating_sub(prefix.width() as u16 + 1) as usize;
+    let shown = if before.width() > max {
+        let skip = before.width() - max;
+        let mut w = 0;
+        input
+            .text
+            .chars()
+            .skip_while(|c| {
+                w += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0);
+                w <= skip
+            })
+            .collect::<String>()
+    } else {
+        input.text.clone()
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(prefix.to_string(), Style::default().fg(th().accent)),
+            Span::raw(shown),
+        ])),
+        area,
+    );
+    let cx = area.x + prefix.width() as u16 + before.width().min(max) as u16;
+    f.set_cursor_position((cx.min(area.x + area.width.saturating_sub(1)), area.y));
+}
+
+fn draw_prompt(f: &mut Frame, app: &App, area: Rect) {
+    let Some(p) = &app.prompt else { return };
+    let r = centered(area, area.width.saturating_sub(4).min(90), 5);
+    f.render_widget(Clear, r);
+    let b = block(&p.title);
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    draw_input_line(f, &p.input, rows[0], "› ");
+    f.render_widget(
+        Paragraph::new(app.t("hint_prompt")).style(Style::default().fg(th().dim)),
+        rows[2].union(rows[1]),
+    );
+}
+
+fn draw_picker(f: &mut Frame, app: &App, area: Rect) {
+    let Some(p) = &app.picker else { return };
+    let mut items: Vec<ListItem> = app.playlists.iter().map(|pl| ListItem::new(pl.name.clone())).collect();
+    items.push(ListItem::new(Span::styled(
+        format!("+ {}", app.t("new_playlist")),
+        Style::default().fg(Color::Green),
+    )));
+    let h = (items.len() as u16 + 2).min(area.height.saturating_sub(2)).max(4);
+    let r = centered(area, 50, h);
+    f.render_widget(Clear, r);
+    let mut st = ListState::default().with_selected(Some(p.sel));
+    f.render_stateful_widget(
+        List::new(items)
+            .block(block(&format!("{} ({})", app.t("add_to_playlist"), p.paths.len())))
+            .highlight_style(th().sel())
+            .highlight_symbol("› "),
+        r,
+        &mut st,
+    );
+}
+
+fn more_label(app: &App, m: MoreItem) -> &'static str {
+    app.t(match m {
+        MoreItem::FlacSearch => "more_flac",
+        MoreItem::CoverChoose => "more_cover_choose",
+        MoreItem::CoverFile => "more_cover_file",
+        MoreItem::CoverPlaceholder => "more_cover_placeholder",
+        MoreItem::ImportFile => "more_import_file",
+        MoreItem::RescanImport => "more_rescan_import",
+        MoreItem::Settings => "settings",
+    })
+}
+
+fn draw_more(f: &mut Frame, app: &App, area: Rect) {
+    let Some(sel) = app.more_menu else { return };
+    let items: Vec<ListItem> = MORE_ITEMS.iter().map(|m| ListItem::new(more_label(app, *m))).collect();
+    let r = centered(area, 44, MORE_ITEMS.len() as u16 + 2);
+    f.render_widget(Clear, r);
+    let mut st = ListState::default().with_selected(Some(sel));
+    f.render_stateful_widget(
+        List::new(items)
+            .block(block(app.t("more")))
+            .style(th().base())
+            .highlight_style(th().sel())
+            .highlight_symbol("› "),
+        r,
+        &mut st,
+    );
+}
+
+fn draw_cover_picker(f: &mut Frame, app: &App, area: Rect) {
+    let Some(sel) = app.cover_picker else { return };
+    let t = th();
+    let cands = app.cover.as_ref().map(|c| c.candidates.clone()).unwrap_or_default();
+    let w = area.width.saturating_sub(4).min(90);
+    let mut items: Vec<ListItem> = cands
+        .iter()
+        .map(|c| {
+            ListItem::new(Line::from(vec![
+                Span::raw(truncate(
+                    &format!("{} — {}", c.artist, c.title),
+                    w.saturating_sub(26) as usize,
+                )),
+                Span::styled(
+                    format!("  {} {} · {}%", c.date, c.country, c.score),
+                    Style::default().fg(t.dim),
+                ),
+            ]))
+        })
+        .collect();
+    items.push(ListItem::new(Span::styled(
+        app.t("more_cover_placeholder"),
+        Style::default().fg(t.dim),
+    )));
+    let h = (items.len() as u16 + 3).min(area.height.saturating_sub(2)).max(5);
+    let r = centered(area, w, h);
+    f.render_widget(Clear, r);
+    let title = if cands.is_empty() {
+        app.t("cover_no_candidates")
+    } else {
+        app.t("cover_choose_title")
+    };
+    let mut st = ListState::default().with_selected(Some(sel));
+    f.render_stateful_widget(
+        List::new(items)
+            .block(block(title))
+            .style(t.base())
+            .highlight_style(t.sel())
+            .highlight_symbol("› "),
+        r,
+        &mut st,
+    );
+}

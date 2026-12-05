@@ -1,0 +1,10 @@
+{"headers":{"status":"success","code":0,"error_message":"","warnings":"","results_count":3},
+ "results":[
+  {"id":"1001","name":"Blue Hour","duration":240,"artist_id":"9","artist_name":"Free Quartet","album_name":"Night Sessions","album_id":"77",
+   "license_ccurl":"http://creativecommons.org/licenses/by-sa/3.0/","shareurl":"https://www.jamendo.com/track/1001",
+   "audio":"https://prod-1.storage.jamendo.com/?trackid=1001&format=mp31","audiodownload":"https://prod-1.storage.jamendo.com/download/track/1001/flac/","audiodownload_allowed":true},
+  {"id":"1002","name":"Blue Hour (Radio Edit)","duration":180,"artist_name":"Free Quartet","album_name":"Singles",
+   "shareurl":"https://www.jamendo.com/track/1002","audiodownload":"","audiodownload_allowed":false},
+  {"id":"1003","name":"Blue Hour","duration":238,"artist_name":"Someone Else","album_name":"Other",
+   "shareurl":"https://www.jamendo.com/track/1003","audiodownload":"","audiodownload_allowed":true}
+ ]}

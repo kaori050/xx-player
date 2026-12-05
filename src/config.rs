@@ -1,0 +1,515 @@
+//! Настройки (TOML через Serde) и пути к каталогам ОС.
+//!
+//! Переменная окружения `XX_PLAYER_HOME` переопределяет все каталоги
+//! (используется в тестах и для портативного режима).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::audio::eq::BAND_COUNT;
+use crate::i18n::Lang;
+
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+impl Paths {
+    pub fn resolve() -> Result<Self> {
+        if let Some(home) = std::env::var_os("XX_PLAYER_HOME") {
+            let home = PathBuf::from(home);
+            return Ok(Self {
+                config_dir: home.join("config"),
+                data_dir: home.join("data"),
+            });
+        }
+        let dirs = directories::ProjectDirs::from("org", "xx", "XX Player")
+            .context("не удалось определить каталоги пользователя")?;
+        Ok(Self {
+            config_dir: dirs.config_dir().to_path_buf(),
+            data_dir: dirs.data_dir().to_path_buf(),
+        })
+    }
+
+    pub fn ensure(&self) -> Result<()> {
+        fs::create_dir_all(&self.config_dir).with_context(|| format!("создание {}", self.config_dir.display()))?;
+        fs::create_dir_all(&self.data_dir).with_context(|| format!("создание {}", self.data_dir.display()))?;
+        Ok(())
+    }
+
+    pub fn settings_file(&self) -> PathBuf {
+        self.config_dir.join("settings.toml")
+    }
+    pub fn session_file(&self) -> PathBuf {
+        self.data_dir.join("session.toml")
+    }
+    pub fn library_db(&self) -> PathBuf {
+        self.data_dir.join("library.sqlite3")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    #[default]
+    Dsp,
+    Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayGainMode {
+    #[default]
+    Off,
+    Track,
+    Album,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryFilter {
+    #[default]
+    All,
+    Flac,
+    HiRes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupMode {
+    #[default]
+    Normal,
+    Mini,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserPreset {
+    pub name: String,
+    pub gains_db: [f32; BAND_COUNT],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EqSettings {
+    pub enabled: bool,
+    pub gains_db: [f32; BAND_COUNT],
+    pub preamp_db: f32,
+    pub auto_preamp: bool,
+    /// id встроенного пресета или `user:<имя>`.
+    pub preset: String,
+    pub user_presets: Vec<UserPreset>,
+}
+
+impl Default for EqSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            gains_db: [0.0; BAND_COUNT],
+            preamp_db: 0.0,
+            auto_preamp: true,
+            preset: "flat".into(),
+            user_presets: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VisualSettings {
+    pub bands: usize,
+    pub fps: u32,
+    pub reduce_motion: bool,
+}
+
+impl Default for VisualSettings {
+    fn default() -> Self {
+        Self {
+            bands: 24,
+            fps: 30,
+            reduce_motion: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorScheme {
+    #[default]
+    Cyan,
+    Green,
+    Black,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutStyle {
+    #[default]
+    Vinyl,
+    Hifi,
+    Minimal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageMode {
+    #[default]
+    Auto,
+    Kitty,
+    Sixel,
+    Iterm2,
+    Halfblocks,
+    Text,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VinylMotion {
+    /// Кадры там, где обновление не мерцает; иначе неподвижная обложка и вращение метки.
+    #[default]
+    Auto,
+    Frames,
+    Static,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    pub color: ColorScheme,
+    pub layout: LayoutStyle,
+    pub images: ImageMode,
+    pub vinyl_motion: VinylMotion,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CoverSettings {
+    /// Загрузка обложек через MusicBrainz / Cover Art Archive.
+    pub online: bool,
+    pub cache_limit_mb: u32,
+}
+
+impl Default for CoverSettings {
+    fn default() -> Self {
+        Self {
+            online: false,
+            cache_limit_mb: 200,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ProviderToggles {
+    pub musicbrainz: bool,
+    pub qobuz: bool,
+    pub bandcamp: bool,
+    pub hdtracks: bool,
+    pub nativedsd: bool,
+    pub jamendo: bool,
+}
+
+impl Default for ProviderToggles {
+    fn default() -> Self {
+        Self {
+            musicbrainz: true,
+            qobuz: true,
+            bandcamp: true,
+            hdtracks: true,
+            nativedsd: true,
+            jamendo: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NetworkSettings {
+    /// Общий выключатель сети (онлайн-поиск, подсказки MusicBrainz, Jamendo).
+    pub enabled: bool,
+    /// Контакт для User-Agent MusicBrainz (URL или e-mail). Пусто — общий адрес проекта.
+    pub contact: String,
+    /// Страна магазинов (ISO 3166-1 alpha-2).
+    pub country: String,
+    pub only_confirmed_flac: bool,
+    pub providers: ProviderToggles,
+    /// Ключ Jamendo хранится только в настройках пользователя или в `JAMENDO_CLIENT_ID`.
+    pub jamendo_client_id: String,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            contact: String::new(),
+            country: "FR".into(),
+            only_confirmed_flac: false,
+            providers: ProviderToggles::default(),
+            jamendo_client_id: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LibrarySettings {
+    pub auto_scan: bool,
+    /// Куда копировать импортированные файлы. `None` — `<первая папка>/Imported`.
+    pub import_dir: Option<PathBuf>,
+}
+
+impl Default for LibrarySettings {
+    fn default() -> Self {
+        Self {
+            auto_scan: true,
+            import_dir: None,
+        }
+    }
+}
+
+pub const CONFIG_VERSION: u32 = 3;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub config_version: u32,
+    pub language: Lang,
+    pub volume: f32,
+    /// Идентификатор устройства CPAL; `None` — устройство по умолчанию.
+    pub device: Option<String>,
+    pub output_mode: OutputMode,
+    pub replaygain: ReplayGainMode,
+    pub limiter: bool,
+    pub filter: LibraryFilter,
+    pub startup_mode: StartupMode,
+    pub eq: EqSettings,
+    pub visual: VisualSettings,
+    pub appearance: AppearanceSettings,
+    pub covers: CoverSettings,
+    pub network: NetworkSettings,
+    pub library: LibrarySettings,
+    /// id действия → клавиша (`"space"`, `"shift+f"`, `"ctrl+r"`). Отсутствующие берутся по умолчанию.
+    pub hotkeys: BTreeMap<String, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            config_version: CONFIG_VERSION,
+            language: Lang::Ru,
+            volume: 0.8,
+            device: None,
+            output_mode: OutputMode::Dsp,
+            replaygain: ReplayGainMode::Off,
+            limiter: true,
+            filter: LibraryFilter::All,
+            startup_mode: StartupMode::Normal,
+            eq: EqSettings::default(),
+            visual: VisualSettings::default(),
+            appearance: AppearanceSettings::default(),
+            covers: CoverSettings::default(),
+            network: NetworkSettings::default(),
+            library: LibrarySettings::default(),
+            hotkeys: BTreeMap::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// Загрузка с восстановлением: старые конфиги дополняются значениями по умолчанию,
+    /// повреждённые поля отбрасываются по одному, нечитаемый файл сохраняется как `*.corrupt`.
+    pub fn load(path: &Path) -> (Self, Option<String>) {
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => return (Self::default(), Some(format!("settings.toml: {e}"))),
+        };
+        let (mut s, warn) = Self::parse_salvage(&text);
+        if warn.is_some() {
+            let backup = path.with_extension("toml.corrupt");
+            let _ = fs::copy(path, &backup);
+        }
+        s.sanitize();
+        s.config_version = CONFIG_VERSION;
+        (s, warn)
+    }
+
+    pub fn parse_salvage(text: &str) -> (Self, Option<String>) {
+        if let Ok(s) = toml::from_str::<Settings>(text) {
+            return (s, None);
+        }
+        let table = match text.parse::<toml::Table>() {
+            Ok(t) => t,
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!(
+                        "settings.toml не читается ({e}); сброшено к значениям по умолчанию"
+                    )),
+                );
+            }
+        };
+        let mut good = match toml::Table::try_from(Settings::default()) {
+            Ok(t) => t,
+            Err(_) => return (Self::default(), Some("settings.toml: внутренняя ошибка".into())),
+        };
+        let mut dropped = Vec::new();
+        for (k, v) in table {
+            let mut candidate = good.clone();
+            // Вложенные таблицы сливаем по полям, чтобы не терять соседние значения.
+            match (candidate.get_mut(&k), &v) {
+                (Some(toml::Value::Table(dst)), toml::Value::Table(src)) => {
+                    let mut merged = dst.clone();
+                    for (ik, iv) in src {
+                        let mut try_t = merged.clone();
+                        try_t.insert(ik.clone(), iv.clone());
+                        let mut probe = good.clone();
+                        probe.insert(k.clone(), toml::Value::Table(try_t.clone()));
+                        if toml::Value::Table(probe).try_into::<Settings>().is_ok() {
+                            merged = try_t;
+                        } else {
+                            dropped.push(format!("{k}.{ik}"));
+                        }
+                    }
+                    candidate.insert(k.clone(), toml::Value::Table(merged));
+                }
+                _ => {
+                    candidate.insert(k.clone(), v.clone());
+                }
+            }
+            if toml::Value::Table(candidate.clone()).try_into::<Settings>().is_ok() {
+                good = candidate;
+            } else {
+                dropped.push(k);
+            }
+        }
+        let s = toml::Value::Table(good).try_into::<Settings>().unwrap_or_default();
+        (
+            s,
+            Some(format!(
+                "settings.toml: повреждённые поля сброшены: {}",
+                dropped.join(", ")
+            )),
+        )
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text = toml::to_string_pretty(self)?;
+        write_atomic(path, text.as_bytes())
+    }
+
+    pub fn sanitize(&mut self) {
+        self.volume = self.volume.clamp(0.0, 1.0);
+        for g in &mut self.eq.gains_db {
+            *g = crate::audio::eq::quantize_gain(*g);
+        }
+        self.eq.preamp_db = self.eq.preamp_db.clamp(-24.0, 12.0);
+        self.visual.bands = self.visual.bands.clamp(4, 64);
+        self.visual.fps = self.visual.fps.clamp(5, 60);
+        self.covers.cache_limit_mb = self.covers.cache_limit_mb.clamp(10, 5000);
+        let c = self.network.country.trim().to_ascii_uppercase();
+        self.network.country = if c.len() == 2 && c.chars().all(|x| x.is_ascii_alphabetic()) {
+            c
+        } else {
+            "FR".into()
+        };
+    }
+}
+
+/// Запись через временный файл, чтобы не оставить повреждённый TOML при сбое.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes).with_context(|| format!("запись {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("переименование в {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.toml");
+        let mut s = Settings {
+            volume: 0.33,
+            ..Default::default()
+        };
+        s.eq.gains_db[3] = 4.5;
+        s.eq.user_presets.push(UserPreset {
+            name: "Мой".into(),
+            gains_db: [1.0; BAND_COUNT],
+        });
+        s.save(&p).unwrap();
+        let (l, err) = Settings::load(&p);
+        assert!(err.is_none());
+        assert_eq!(l, s);
+    }
+
+    #[test]
+    fn old_stage2_config_gets_new_defaults() {
+        let old = "language = \"en\"\nvolume = 0.5\n[eq]\nenabled = false\n";
+        let (s, warn) = Settings::parse_salvage(old);
+        assert!(warn.is_none());
+        assert_eq!(s.language, Lang::En);
+        assert!(!s.eq.enabled);
+        assert_eq!(s.appearance, AppearanceSettings::default());
+        assert_eq!(s.network.country, "FR");
+    }
+
+    #[test]
+    fn partially_broken_config_keeps_good_fields() {
+        let text = "volume = 0.4\nlimiter = \"maybe\"\n[appearance]\ncolor = \"green\"\nlayout = \"nonsense\"\n";
+        let (s, warn) = Settings::parse_salvage(text);
+        let w = warn.unwrap();
+        assert!(w.contains("limiter") && w.contains("appearance.layout"), "{w}");
+        assert_eq!(s.volume, 0.4);
+        assert_eq!(s.appearance.color, ColorScheme::Green);
+        assert_eq!(s.appearance.layout, LayoutStyle::Vinyl);
+    }
+
+    #[test]
+    fn broken_settings_fall_back_to_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.toml");
+        fs::write(&p, "volume = \"громко\"").unwrap();
+        let (l, err) = Settings::load(&p);
+        assert!(err.is_some());
+        assert_eq!(l, Settings::default());
+        assert!(dir.path().join("s.toml.corrupt").exists(), "копия повреждённого файла");
+        // Совсем не TOML.
+        fs::write(&p, "\u{0}\u{1}<<<").unwrap();
+        let (l, err) = Settings::load(&p);
+        assert!(err.is_some() && l == Settings::default());
+    }
+
+    #[test]
+    fn save_is_atomic_and_roundtrips_new_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.toml");
+        let mut s = Settings::default();
+        s.appearance.color = ColorScheme::Green;
+        s.appearance.layout = LayoutStyle::Hifi;
+        s.network.enabled = true;
+        s.hotkeys.insert("next".into(), "ctrl+right".into());
+        s.save(&p).unwrap();
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "временные файлы не остаются: {names:?}");
+        let (l, err) = Settings::load(&p);
+        assert!(err.is_none());
+        assert_eq!(l, s);
+    }
+}

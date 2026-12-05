@@ -1,0 +1,545 @@
+//! Приёмочные проверки этапа 5: полный путь пользователя на синтетическом альбоме, ошибки,
+//! частоты 44.1/48/96/192 кГц, порядок поиска и тип ссылки по Enter.
+//!
+//! Звуковая карта не нужна: в `cargo test` вывод идёт на виртуальное устройство `xx:null`
+//! (поток по часам с тем же DSP), `xx:null@<частота>` — устройство с одной частотой
+//! (проверка ресемплера), `xx:none` — имитация отсутствия устройств. Браузер не запускается:
+//! `net::open_in_browser` в тестах только проверяет и записывает адрес.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::tests::{ctrl, key, library_app, paths, render, type_text, wait_scan};
+use crate::app::{App, Nav, Screen};
+use crate::audio::{Command, EngineHandle, PlayState, dsp::Shared};
+use crate::config::{ColorScheme, ImageMode, LayoutStyle};
+use crate::cover::CoverSource;
+use crate::search::{Entry, ResultKind, SearchResult, Source};
+use crate::testgen;
+use crate::ui::{art, flac, keys};
+
+fn wait_for(app: &mut App, what: &str, secs: u64, mut ok: impl FnMut(&App) -> bool) {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(secs) {
+        app.tick();
+        if ok(app) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    panic!(
+        "не дождались: {what}; состояние {:?}, сообщение {:?}",
+        app.status.state,
+        app.current_message()
+    );
+}
+
+fn album_flac(dir: &Path, name: &str, rate: u32, bits: u32, title: &str, cover: bool) -> PathBuf {
+    let p = dir.join(name);
+    let png = testgen::cover_png(64, [200, 40, 160]);
+    testgen::write_flac_with_picture(
+        &p,
+        rate,
+        bits,
+        2,
+        &testgen::sine_samples(rate, 2, 4.0, 440.0, 0.4),
+        &[
+            ("TITLE", title),
+            ("ARTIST", "Синтетический Исполнитель"),
+            ("ALBUM", "Проверочный Альбом"),
+            ("TRACKNUMBER", "1"),
+        ],
+        cover.then_some(png.as_slice()),
+    )
+    .unwrap();
+    p
+}
+
+/// Полный путь: создать папку → добавить FLAC с кириллицей и обложкой → F5 → найти → включить →
+/// EQ → цвет и оформление → мини-режим → пауза → демо → перезапуск с восстановлением очереди.
+#[test]
+fn full_user_path_on_synthetic_album() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    assert_eq!(app.screen, Screen::AddRoot { first_run: true });
+
+    // 3 — «Создать папку»: поле заполнено путём по умолчанию, Ctrl+U очищает его.
+    key(&mut app, KeyCode::Char('3'));
+    ctrl(&mut app, 'u');
+    let root = dir.path().join("Моя музыка");
+    type_text(&mut app, &root.to_string_lossy());
+    key(&mut app, KeyCode::Enter);
+    assert!(root.is_dir(), "папка создана");
+    assert_eq!(app.roots.len(), 1);
+    assert_eq!(app.roots[0].path.canonicalize().unwrap(), root.canonicalize().unwrap());
+    wait_for(&mut app, "сканирование пустой папки", 10, |a| {
+        !a.scanning()
+    });
+    assert!(app.tracks.is_empty());
+    let s = render(&mut app, 100, 30);
+    assert!(s.contains("нет аудиофайлов"), "{s}");
+
+    // Добавить FLAC с кириллицей и встроенной обложкой, пересканировать по F5.
+    let album = root.join("Проверочный Альбом");
+    std::fs::create_dir_all(&album).unwrap();
+    let f = album_flac(&album, "01 Привет, мир.flac", 44_100, 16, "Привет, мир", true);
+    let original = std::fs::read(&f).unwrap();
+    app.screen = Screen::Main;
+    key(&mut app, KeyCode::F(5));
+    wait_scan(&mut app, 1);
+    assert_eq!(app.tracks[0].title, "Привет, мир");
+
+    // Поиск: «привет» находит трек; Enter открывает альбом, Enter на треке — воспроизведение.
+    key(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "привет");
+    let labels: Vec<String> = app
+        .search
+        .as_ref()
+        .unwrap()
+        .hits
+        .iter()
+        .map(|h| h.label.clone())
+        .collect();
+    assert!(labels.iter().any(|l| l.contains("Привет, мир")), "{labels:?}");
+    let ti = app
+        .search
+        .as_ref()
+        .unwrap()
+        .hits
+        .iter()
+        .position(|h| h.kind_label == "track")
+        .expect("в выдаче есть трек");
+    app.search.as_mut().unwrap().sel = ti;
+    key(&mut app, KeyCode::Enter);
+    assert!(app.search.is_none());
+    if !matches!(app.level().nav, Nav::AlbumTracks { .. }) || app.queue.is_empty() {
+        // В зависимости от выбранного пункта Enter открывает альбом — тогда играем трек из списка.
+        if app.queue.is_empty() {
+            key(&mut app, KeyCode::Enter);
+        }
+    }
+    wait_for(&mut app, "воспроизведение", 10, |a| {
+        a.status.state == PlayState::Playing
+    });
+    let out = app.status.output.clone().expect("устройство открыто");
+    assert_eq!(out.sample_rate, 44_100, "частота исходника без подмены");
+    assert_eq!(out.resampled_from, None);
+    assert!(out.device_name.contains("Виртуальный"), "{}", out.device_name);
+    assert_eq!(app.status.source.as_ref().unwrap().bits_per_sample, Some(16));
+
+    // Обложка берётся из тегов файла.
+    wait_for(&mut app, "обложка", 10, |a| {
+        a.cover.as_ref().is_some_and(|c| c.image.is_some())
+    });
+    assert_eq!(app.cover.as_ref().unwrap().source, CoverSource::Tag);
+
+    // Позиция идёт.
+    wait_for(&mut app, "позиция > 0.6 с", 10, |a| a.engine.position() > 0.6);
+
+    // EQ.
+    key(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.screen, Screen::Eq);
+    key(&mut app, KeyCode::Up);
+    assert_eq!(app.shared.eq.gains()[app.eq_sel], 0.5);
+    let s = render(&mut app, 100, 32);
+    assert!(s.contains("Эквалайзер"), "{s}");
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen, Screen::Main);
+
+    // Цвет и оформление переключаются сразу и сохраняются.
+    let (c0, l0) = (app.settings.appearance.color, app.settings.appearance.layout);
+    key(&mut app, KeyCode::Char('c'));
+    key(&mut app, KeyCode::Char('o'));
+    assert_ne!(app.settings.appearance.color, c0);
+    assert_ne!(app.settings.appearance.layout, l0);
+    render(&mut app, 120, 34);
+    let (c1, l1) = (app.settings.appearance.color, app.settings.appearance.layout);
+
+    // Мини-режим.
+    key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.screen, Screen::Mini);
+    let s = render(&mut app, 30, 8);
+    assert!(s.contains("Привет"), "{s}");
+    key(&mut app, KeyCode::Char('v'));
+
+    // Пауза.
+    key(&mut app, KeyCode::Char(' '));
+    wait_for(&mut app, "пауза", 5, |a| a.status.state == PlayState::Paused);
+    let pos = app.engine.position();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!((app.engine.position() - pos).abs() < 0.02, "на паузе позиция стоит");
+
+    // Демо: подпись, звук и очередь не трогаются.
+    let q = app.queue.clone();
+    app.enter_demo();
+    let s = render(&mut app, 40, 10);
+    assert!(s.contains("ДЕМО"), "{s}");
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen, Screen::Main);
+    assert_eq!(app.queue, q);
+    assert_eq!(app.status.state, PlayState::Paused);
+
+    // Перезапуск: очередь и позиция восстанавливаются на паузе.
+    app.save_session();
+    app.shutdown();
+    drop(app);
+    let mut app2 = App::new(paths(dir.path()), false, false).unwrap();
+    assert_eq!(app2.queue, q);
+    assert_eq!(app2.settings.appearance.color, c1);
+    assert_eq!(app2.settings.appearance.layout, l1);
+    wait_for(&mut app2, "восстановление на паузе", 10, |a| {
+        a.status.state == PlayState::Paused && a.status.path.is_some()
+    });
+    assert!(
+        (app2.engine.position() - pos).abs() < 0.3,
+        "{} vs {pos}",
+        app2.engine.position()
+    );
+    assert_eq!(std::fs::read(&f).unwrap(), original, "аудиофайл не изменён");
+}
+
+#[test]
+fn no_device_reports_error_then_virtual_device_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library_app(dir.path());
+    app.engine.send(Command::SetDevice(Some("xx:none".into())));
+    app.queue = app.tracks.iter().take(1).map(|t| t.path.clone()).collect();
+    app.play_index(0);
+    wait_for(
+        &mut app,
+        "сообщение об отсутствии устройства",
+        10,
+        |a| a.current_message().is_some_and(|m| m.contains("нет устройства")),
+    );
+    assert_ne!(app.status.state, PlayState::Playing);
+    render(&mut app, 100, 30);
+    // Устройство появилось (в тесте — виртуальное): трек продолжается без перезапуска программы.
+    app.engine.send(Command::SetDevice(Some("xx:null".into())));
+    app.play_index(0);
+    wait_for(
+        &mut app,
+        "воспроизведение после восстановления",
+        10,
+        |a| a.status.state == PlayState::Playing,
+    );
+}
+
+#[test]
+fn corrupt_file_is_reported_and_app_keeps_working_and_quits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library_app(dir.path());
+    let broken = dir.path().join("music").join("Без тегов").join("повреждённый.flac");
+    assert!(
+        !app.tracks.iter().any(|t| t.path == broken),
+        "повреждённый файл не попадает в медиатеку"
+    );
+    // Воспроизвести напрямую (как из M3U): ошибка в строке состояния, без паники.
+    let good = app.tracks[0].path.clone();
+    app.queue = vec![broken.clone(), good.clone()];
+    app.play_index(0);
+    wait_for(&mut app, "ошибка воспроизведения", 10, |a| {
+        a.current_message().is_some_and(|m| m.contains("повреждённый"))
+    });
+    let s = render(&mut app, 100, 30);
+    assert!(s.contains("XX Player") || !s.is_empty());
+    // После ошибки следующий трек играет, а выход штатный.
+    app.play_index(1);
+    wait_for(&mut app, "следующий трек", 10, |a| {
+        a.status.state == PlayState::Playing
+    });
+    key(&mut app, KeyCode::Char('q'));
+    assert!(app.quit);
+    app.shutdown();
+}
+
+#[test]
+fn empty_folder_and_missing_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("пусто");
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.add_root(&empty);
+    wait_for(&mut app, "скан пустой папки", 10, |a| !a.scanning());
+    app.screen = Screen::Main;
+    assert!(app.tracks.is_empty());
+    let s = render(&mut app, 100, 30);
+    assert!(s.contains("нет аудиофайлов") && !s.contains("Идёт сканирование"), "{s}");
+    // Папку удалили между запусками: без паники, сообщение в журнале.
+    std::fs::remove_dir(&empty).unwrap();
+    key(&mut app, KeyCode::F(5));
+    wait_for(&mut app, "скан отсутствующей папки", 10, |a| {
+        !a.scanning()
+    });
+    render(&mut app, 100, 30);
+    // Пустая очередь: пробел/следующий ничего не ломают.
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Char('n'));
+    app.tick();
+    assert_eq!(app.status.state, PlayState::Stopped);
+}
+
+/// Терминал без графических протоколов и без ответа на запросы: картинки рисуются полублоками или
+/// текстом, все режимы и размеры (включая 1×1) рисуются без паники.
+#[test]
+fn no_graphics_terminal_all_image_modes_and_resize() {
+    assert_eq!(art::choose_backend(ImageMode::Auto, None), art::Backend::Halfblocks);
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library_app(dir.path());
+    assert!(app.art.detected().is_none(), "в тестах графика не запрашивается");
+    let p = app
+        .tracks
+        .iter()
+        .find(|t| t.album == "Тоны (Hi-Res)")
+        .unwrap()
+        .path
+        .clone();
+    app.queue = vec![p];
+    app.play_index(0);
+    wait_for(&mut app, "обложка", 10, |a| {
+        a.cover.as_ref().is_some_and(|c| c.image.is_some())
+    });
+    for mode in [ImageMode::Auto, ImageMode::Halfblocks, ImageMode::Text, ImageMode::Off] {
+        app.settings.appearance.images = mode;
+        for layout in [LayoutStyle::Vinyl, LayoutStyle::Hifi, LayoutStyle::Minimal] {
+            app.settings.appearance.layout = layout;
+            for (w, h) in [(160, 50), (120, 34), (80, 24), (60, 20), (30, 8), (10, 3), (1, 1)] {
+                render(&mut app, w, h);
+            }
+        }
+    }
+    // 16 цветов: выделение видно.
+    app.truecolor = false;
+    app.settings.appearance.color = ColorScheme::Green;
+    let s = render(&mut app, 100, 30);
+    assert!(s.contains("Медиатека") && s.contains("Ля 440"), "{s}");
+    // Мини и EQ на 1×1.
+    for scr in [Screen::Mini, Screen::Eq, Screen::Settings, Screen::Help] {
+        app.screen = scr;
+        render(&mut app, 1, 1);
+        render(&mut app, 20, 4);
+    }
+}
+
+// ------------------------------------------------------------------ частоты
+
+fn wait_engine(
+    h: &EngineHandle,
+    what: &str,
+    mut ok: impl FnMut(&crate::audio::Status) -> bool,
+) -> crate::audio::Status {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(10) {
+        let s = h.status();
+        if ok(&s) {
+            return s;
+        }
+        while let Ok(ev) = h.events.try_recv() {
+            if let crate::audio::EngineEvent::Error { message, .. } = ev {
+                panic!("{what}: ошибка движка: {message}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("не дождались: {what}");
+}
+
+fn rate_files(dir: &Path) -> Vec<(u32, u32, PathBuf)> {
+    [(44_100, 16), (48_000, 24), (96_000, 24), (192_000, 24)]
+        .into_iter()
+        .map(|(r, b)| {
+            let p = album_flac(dir, &format!("{r}.flac"), r, b, &format!("{r} Гц"), false);
+            (r, b, p)
+        })
+        .collect()
+}
+
+/// Устройство принимает любую частоту: поток открывается на частоте файла, ресемплер выключен,
+/// разрядность исходника видна; переключение 44.1 → 48 → 96 → 192 → 44.1.
+#[test]
+fn sample_rates_switch_natively() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = rate_files(dir.path());
+    let h = EngineHandle::spawn(Arc::new(Shared::default()), Some("xx:null".into()));
+    let order = [0, 1, 2, 3, 0, 3, 1];
+    for i in order {
+        let (rate, bits, p) = &files[i];
+        h.send(Command::Load {
+            path: p.clone(),
+            start_secs: 0.0,
+            paused: false,
+        });
+        let s = wait_engine(&h, &format!("{rate} Гц"), |s| {
+            s.path.as_ref() == Some(p) && s.state == PlayState::Playing && s.output.is_some()
+        });
+        let out = s.output.unwrap();
+        assert_eq!(out.sample_rate, *rate);
+        assert_eq!(out.resampled_from, None, "{rate}: без ресемплинга");
+        assert_eq!(s.source.as_ref().unwrap().sample_rate, *rate);
+        assert_eq!(s.source.as_ref().unwrap().bits_per_sample, Some(*bits));
+        // Позиция идёт с правильной скоростью для этой частоты.
+        let p0 = h.position();
+        std::thread::sleep(Duration::from_millis(300));
+        let d = h.position() - p0;
+        assert!((0.1..1.0).contains(&d), "{rate}: позиция прошла {d:.3} с за 0.3 с");
+    }
+    h.send(Command::Shutdown);
+}
+
+/// Устройство с одной частотой (48 кГц): всё, кроме 48 кГц, идёт через ресемплер, и это показано.
+#[test]
+fn sample_rates_through_fixed_48k_device_are_resampled_and_labelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = rate_files(dir.path());
+    let h = EngineHandle::spawn(Arc::new(Shared::default()), Some("xx:null@48000".into()));
+    for i in [0, 1, 2, 3, 1, 0] {
+        let (rate, _, p) = &files[i];
+        h.send(Command::Load {
+            path: p.clone(),
+            start_secs: 0.0,
+            paused: false,
+        });
+        let s = wait_engine(&h, &format!("{rate} → 48000"), |s| {
+            s.path.as_ref() == Some(p) && s.state == PlayState::Playing && s.output.is_some()
+        });
+        let out = s.output.unwrap();
+        assert_eq!(out.sample_rate, 48_000);
+        let expect = (*rate != 48_000).then_some(*rate);
+        assert_eq!(out.resampled_from, expect, "{rate}");
+        let p0 = h.position();
+        std::thread::sleep(Duration::from_millis(300));
+        let d = h.position() - p0;
+        assert!((0.1..1.0).contains(&d), "{rate}: позиция прошла {d:.3} с за 0.3 с");
+    }
+    h.send(Command::Shutdown);
+}
+
+// ------------------------------------------------------------------ поиск и Enter
+
+fn res(source: Source, kind: ResultKind, entry: Entry, title: &str) -> SearchResult {
+    let mut r = SearchResult::new(source, kind, entry, title, "Исполнитель");
+    r.matched = 100;
+    r
+}
+
+/// Сборник с точным совпадением трека и исполнителя стоит выше одиночного трека, даже если трек
+/// сам по себе совпадает лучше и имеет более высокое качество.
+#[test]
+fn compilation_with_exact_match_ranks_before_single_track() {
+    let mut comp = res(
+        Source::MusicBrainz,
+        ResultKind::ReleaseLink,
+        Entry::Compilation,
+        "Лучшее",
+    );
+    comp.contains_query_track = true;
+    comp.matched = 80;
+    comp.release_mbid = Some("c".into());
+    let mut single = res(Source::MusicBrainz, ResultKind::ReleaseLink, Entry::Track, "Песня");
+    single.quality.flac = Some(true);
+    single.quality.confirmed = true;
+    single.quality.bits = Some(24);
+    single.quality.rate = Some(192_000);
+    single.release_mbid = Some("s".into());
+    let mut other_album = res(Source::MusicBrainz, ResultKind::ReleaseLink, Entry::Album, "Другое");
+    other_album.release_mbid = Some("o".into());
+    let mut store = res(Source::Qobuz, ResultKind::ExternalSearch, Entry::Store, "Qobuz");
+    store.url = Some("https://www.qobuz.com/fr-fr/search?q=x".into());
+    let ranked = crate::search::rank(vec![store, single, other_album, comp], &Default::default(), 50);
+    let order: Vec<Entry> = ranked.iter().map(|r| r.entry).collect();
+    assert_eq!(
+        order,
+        vec![Entry::Compilation, Entry::Album, Entry::Track, Entry::Store],
+        "{:?}",
+        ranked.iter().map(|r| &r.title).collect::<Vec<_>>()
+    );
+    assert!(ranked[0].contains_query_track);
+}
+
+fn press_enter_on(app: &mut App, r: SearchResult) -> Vec<String> {
+    crate::net::OPENED.with(|o| o.borrow_mut().clear());
+    let p = app.flac.as_mut().unwrap();
+    p.shown = vec![r];
+    p.sel = Some(0);
+    flac::handle_key(app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    crate::net::OPENED.with(|o| o.borrow().clone())
+}
+
+/// Enter открывает правильный тип ссылки: оффер — прямой файл, релиз — страницу релиза,
+/// магазин — проверенную страницу поиска, локальный результат — воспроизведение, а чужой
+/// хост или http не открываются.
+#[test]
+fn enter_opens_the_right_kind_of_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library_app(dir.path());
+    key(&mut app, KeyCode::Char('m'));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.flac.is_some());
+
+    let mut offer = res(Source::Jamendo, ResultKind::ConfirmedOffer, Entry::Track, "Оффер");
+    offer.url = Some("https://www.jamendo.com/track/1".into());
+    offer.download_url = Some("https://prod-1.storage.jamendo.com/download/track/1/flac/".into());
+    assert_eq!(flac::link_for(&offer), offer.download_url);
+    let opened = press_enter_on(&mut app, offer.clone());
+    assert_eq!(opened, vec![offer.download_url.clone().unwrap()]);
+
+    let mut release = res(Source::MusicBrainz, ResultKind::ReleaseLink, Entry::Album, "Релиз");
+    release.url = Some("https://musicbrainz.org/release/11111111-2222-3333-4444-555555555555".into());
+    release.download_url = Some("https://example.org/should-not-open.flac".into());
+    assert_eq!(
+        flac::link_for(&release),
+        release.url,
+        "у релиза не берётся download_url"
+    );
+    let opened = press_enter_on(&mut app, release.clone());
+    assert_eq!(opened, vec![release.url.clone().unwrap()]);
+
+    let mut store = res(Source::Bandcamp, ResultKind::ExternalSearch, Entry::Store, "Bandcamp");
+    store.url = Some("https://bandcamp.com/search?q=%D0%9B%D1%8F".into());
+    let opened = press_enter_on(&mut app, store.clone());
+    assert_eq!(opened, vec![store.url.clone().unwrap()]);
+
+    // Каталог без шаблона поиска: открывается каталог, запрос — в сообщении для копирования.
+    let mut catalog = res(Source::HdTracks, ResultKind::ExternalSearch, Entry::Store, "HDtracks");
+    catalog.url = Some("https://www.hdtracks.com/".into());
+    catalog.copy_query = true;
+    let opened = press_enter_on(&mut app, catalog);
+    assert_eq!(opened.len(), 1);
+    assert!(app.current_message().is_some());
+
+    // Небезопасные адреса не открываются.
+    let mut bad = res(Source::MusicBrainz, ResultKind::ReleaseLink, Entry::Album, "Плохо");
+    bad.url = Some("http://musicbrainz.org/release/x".into());
+    assert!(press_enter_on(&mut app, bad.clone()).is_empty());
+    bad.url = Some("https://evil.example/".into());
+    assert!(press_enter_on(&mut app, bad).is_empty());
+
+    // Нет ссылки — сообщение, без перехода.
+    let none = res(Source::MusicBrainz, ResultKind::ReleaseLink, Entry::Album, "Без ссылки");
+    assert!(press_enter_on(&mut app, none).is_empty());
+
+    // Локальный результат играет, браузер не открывается.
+    let mut local = res(Source::Local, ResultKind::ConfirmedOffer, Entry::Track, "Ля 440");
+    let lp = app.tracks[0].path.clone();
+    local.local_path = Some(lp.clone());
+    assert!(press_enter_on(&mut app, local).is_empty());
+    assert!(app.flac.is_none());
+    assert_eq!(app.queue, vec![lp]);
+    wait_for(&mut app, "локальное воспроизведение", 10, |a| {
+        a.status.state == PlayState::Playing
+    });
+}
+
+/// Панель «Найти FLAC» после закрытия не мешает горячим клавишам после закрытия.
+#[test]
+fn keys_after_flac_panel_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library_app(dir.path());
+    keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+    assert!(app.flac.is_some());
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.screen, Screen::Eq);
+}

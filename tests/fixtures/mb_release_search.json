@@ -1,0 +1,14 @@
+{"created":"2026-12-05T10:00:00.000Z","count":3,"offset":0,"releases":[
+ {"id":"11111111-1111-4111-8111-111111111111","score":100,"title":"Kind of Blue","status":"Official","date":"2015-06-01","country":"FR",
+  "artist-credit":[{"name":"Miles Davis","artist":{"id":"561d854a-6a28-4aa7-8c99-323e6ce46c2a","name":"Miles Davis"}}],
+  "release-group":{"id":"aaaaaaaa-1111-4111-8111-111111111111","primary-type":"Album","secondary-types":[]},
+  "track-count":5,"media":[{"format":"Digital Media","track-count":5}]},
+ {"id":"22222222-2222-4222-8222-222222222222","score":95,"title":"Kind of Blue","disambiguation":"50th anniversary remaster","status":"Official","date":"2009-09-29","country":"US",
+  "artist-credit":[{"name":"Miles Davis","artist":{"id":"561d854a-6a28-4aa7-8c99-323e6ce46c2a","name":"Miles Davis"}}],
+  "release-group":{"id":"aaaaaaaa-1111-4111-8111-111111111111","primary-type":"Album"},
+  "track-count":6,"media":[{"format":"CD","track-count":6}]},
+ {"id":"33333333-3333-4333-8333-333333333333","score":80,"title":"Jazz Masters","status":"Official","date":"2020","country":"FR",
+  "artist-credit":[{"name":"Various Artists","artist":{"id":"89ad4ac3-39f7-470e-963a-56509c546377","name":"Various Artists"}}],
+  "release-group":{"id":"bbbbbbbb-3333-4333-8333-333333333333","primary-type":"Album","secondary-types":["Compilation"]},
+  "track-count":3,"media":[{"format":"Digital Media","track-count":3}]}
+]}

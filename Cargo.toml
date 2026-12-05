@@ -1,0 +1,37 @@
+[package]
+name = "xx-player"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+arboard = "3.7.0"
+audioadapter-buffers = "5.2.0"
+cpal = "0.18.2"
+crossterm = "0.29.0"
+directories = "6.0.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+lofty = "0.25.5"
+notify = "9.0.0"
+ratatui = "0.30.2"
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+ringbuf = "0.6.0"
+rubato = "5.1.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustfft = "6.4.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+symphonia = { version = "0.6.1", features = ["all"] }
+toml = "1.2.3"
+unicode-normalization = "0.1.26"
+unicode-width = "0.2.3"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
