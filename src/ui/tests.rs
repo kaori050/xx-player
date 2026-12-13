@@ -231,6 +231,39 @@ pub(super) fn wait_scan(app: &mut App, expect_tracks: usize) {
 }
 
 #[test]
+fn caps_lock_opens_screens_and_keeps_the_queue_and_typed_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+    for (letter, screen) in [
+        ('S', Screen::Settings),
+        ('Ы', Screen::Settings),
+        ('E', Screen::Eq),
+        ('М', Screen::Mini),
+    ] {
+        key(&mut app, KeyCode::Char(letter));
+        assert_eq!(app.screen, screen);
+        key(&mut app, KeyCode::Char(letter));
+        assert_eq!(app.screen, Screen::Main);
+    }
+    app.queue.push(PathBuf::from("test.flac"));
+    for letter in ['C', 'С'] {
+        let before = app.settings.appearance.color;
+        key(&mut app, KeyCode::Char(letter));
+        assert_ne!(app.settings.appearance.color, before);
+        assert_eq!(app.queue.len(), 1);
+    }
+    key(&mut app, KeyCode::Char('F'));
+    assert!(app.flac.is_none());
+    keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::SHIFT));
+    type_text(&mut app, "SЫ CС FА");
+    assert_eq!(app.flac.as_ref().unwrap().input.text, "SЫ CС FА");
+    key(&mut app, KeyCode::Esc);
+    keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('с'), KeyModifiers::SHIFT));
+    assert!(app.queue.is_empty());
+}
+
+#[test]
 fn russian_layout_controls_screens_and_keeps_text_intact() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(paths(dir.path()), false, false).unwrap();
@@ -265,7 +298,7 @@ fn russian_layout_controls_screens_and_keeps_text_intact() {
     ctrl(&mut app, 'г');
     assert!(app.search.as_ref().unwrap().input.text.is_empty());
     key(&mut app, KeyCode::Esc);
-    key(&mut app, KeyCode::Char('А'));
+    keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('А'), KeyModifiers::SHIFT));
     let before = app.flac.as_ref().unwrap().filters.only_confirmed;
     type_text(&mut app, "Ёлка, Мумий Тролль");
     ctrl(&mut app, 'а');

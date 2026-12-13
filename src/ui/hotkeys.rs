@@ -20,17 +20,16 @@ fn qwerty(c: char, shift: bool) -> char {
     let Some(i) = RU.chars().position(|ch| ch == lower) else {
         return c;
     };
-    let row = if shift || c.is_uppercase() { SHIFTED } else { EN };
+    let row = if shift { SHIFTED } else { EN };
     row[i] as char
 }
 
 pub(super) fn command_key(mut k: KeyEvent) -> KeyEvent {
     if let KeyCode::Char(c) = k.code {
+        // Windows reports physical Shift independently of the character's case.
+        // With Caps Lock, S is unshifted and Shift+S produces a lowercase s.
         let mapped = qwerty(c, k.modifiers.contains(KeyModifiers::SHIFT));
-        if mapped.is_ascii_uppercase() {
-            k.modifiers.insert(KeyModifiers::SHIFT);
-        }
-        k.code = KeyCode::Char(mapped.to_ascii_lowercase());
+        k.code = KeyCode::Char(mapped.to_lowercase().next().unwrap_or(mapped));
     }
     k
 }
@@ -188,19 +187,12 @@ pub struct KeySpec {
 }
 
 impl KeySpec {
-    /// Нормализация события: заглавная буква = shift + строчная; для прочих символов
-    /// shift не учитывается (терминалы присылают его по-разному для «?», «+»).
+    /// У букв учитываем модификатор Shift, у знаков — сам символ («?», «+»).
     pub fn from_event(k: &KeyEvent) -> Self {
         let k = command_key(*k);
         let mut shift = k.modifiers.contains(KeyModifiers::SHIFT);
         let code = match k.code {
-            KeyCode::Char(c) if c.is_alphabetic() => {
-                if c.is_uppercase() {
-                    shift = true;
-                }
-                KeyCode::Char(c.to_lowercase().next().unwrap_or(c))
-            }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c) if !c.is_alphabetic() => {
                 shift = false;
                 KeyCode::Char(c)
             }
@@ -391,8 +383,18 @@ impl Keymap {
 
     pub fn action_for(&self, ev: &KeyEvent) -> Option<Action> {
         let k = KeySpec::from_event(ev);
-        if let Some((&action, _)) = self.map.iter().find(|(_, s)| **s == k) {
+        let lookup = |key| {
+            self.map
+                .iter()
+                .find_map(|(&action, &spec)| (spec == key).then_some(action))
+        };
+        if let Some(action) = lookup(k) {
             return Some(action);
+        }
+        // Legacy terminals can synthesize Shift for every uppercase letter.
+        // Prefer explicit Shift bindings, then allow plain letters like S and Ы.
+        if k.shift && !k.ctrl && !k.alt && matches!(ev.code, KeyCode::Char(c) if c.is_uppercase()) {
+            return lookup(KeySpec { shift: false, ..k });
         }
         // На русской раскладке клавиша /? даёт точку и запятую. Терминал
         // может не передать Shift. Явные назначения на эти знаки приоритетнее.
@@ -439,7 +441,7 @@ mod tests {
             ("йцукенгшщзхъ", "qwertyuiop[]"),
             ("фывапролджэ", "asdfghjkl;'"),
             ("ячсмитьбю", "zxcvbnm,."),
-            ("ЁХЪЖЭБЮ", "~{}:\"<>"),
+            ("ЁХЪЖЭБЮ", "`[];',."),
         ] {
             for (r, e) in ru.chars().zip(en.chars()) {
                 for mods in [KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::ALT] {
@@ -461,13 +463,23 @@ mod tests {
                 } else {
                     KeyModifiers::NONE
                 };
-                assert_eq!(km.action_for(&ev(KeyCode::Char(ru), mods)), Some(*action));
+                for letter in [c, ru] {
+                    // Shift reverses the case when Caps Lock is on.
+                    let upper = letter.to_uppercase().next().unwrap();
+                    for ch in [letter, upper] {
+                        let event = ev(KeyCode::Char(ch), mods);
+                        assert_eq!(km.action_for(&event), Some(*action), "{ch} {mods:?}");
+                        assert_eq!(KeySpec::from_event(&event), spec);
+                    }
+                }
             }
         }
-        assert_eq!(
-            km.action_for(&ev(KeyCode::Char('А'), KeyModifiers::NONE)),
-            Some(Action::FlacSearch)
-        );
+        for (r, e) in "ёхъжэбю".chars().zip("~{}:\"<>".chars()) {
+            assert_eq!(
+                command_key(ev(KeyCode::Char(r), KeyModifiers::SHIFT)).code,
+                KeyCode::Char(e)
+            );
+        }
         assert_eq!(
             km.action_for(&ev(KeyCode::Char('С'), KeyModifiers::SHIFT)),
             Some(Action::ClearQueue)
@@ -481,6 +493,29 @@ mod tests {
             km.action_for(&ev(KeyCode::Char(','), KeyModifiers::SHIFT)),
             Some(Action::Help)
         );
+    }
+
+    #[test]
+    fn uppercase_shortcuts_respect_rebindings_and_modifiers() {
+        let (mut km, _) = Keymap::from_settings(&BTreeMap::new());
+        for c in ['S', 'Ы'] {
+            assert_eq!(
+                km.action_for(&ev(KeyCode::Char(c), KeyModifiers::SHIFT)),
+                Some(Action::Settings)
+            );
+        }
+        km.bind(Action::Next, "shift+s").unwrap();
+        km.bind(Action::Prev, "ctrl+s").unwrap();
+        for c in ['S', 'Ы', 's', 'ы'] {
+            for (mods, expected) in [
+                (KeyModifiers::NONE, Some(Action::Settings)),
+                (KeyModifiers::SHIFT, Some(Action::Next)),
+                (KeyModifiers::CONTROL, Some(Action::Prev)),
+                (KeyModifiers::ALT, None),
+            ] {
+                assert_eq!(km.action_for(&ev(KeyCode::Char(c), mods)), expected);
+            }
+        }
     }
 
     #[test]
@@ -509,14 +544,14 @@ mod tests {
     #[test]
     fn parse_and_match() {
         let (km, _) = Keymap::from_settings(&BTreeMap::new());
-        // Shift+F приходит как 'F' с SHIFT или без него.
+        // С Caps Lock заглавная F без Shift меняет фильтр.
         assert_eq!(
             km.action_for(&ev(KeyCode::Char('F'), KeyModifiers::SHIFT)),
             Some(Action::FlacSearch)
         );
         assert_eq!(
             km.action_for(&ev(KeyCode::Char('F'), KeyModifiers::NONE)),
-            Some(Action::FlacSearch)
+            Some(Action::Filter)
         );
         assert_eq!(
             km.action_for(&ev(KeyCode::Char('f'), KeyModifiers::NONE)),
