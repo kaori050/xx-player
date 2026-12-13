@@ -19,15 +19,31 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
-const HELP: &str = "XX Player — локальный аудиоплеер для терминала
+fn cli_help() -> String {
+    let lang = config::Paths::resolve()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p.settings_file()).ok())
+        .map(|text| config::Settings::parse_salvage(&text).0.language)
+        .unwrap_or_default();
+    let t = |key| i18n::tr(lang, key);
+    format!(
+        "XX Player — {}
 
-Использование:
+{}
   xx-player [--mini] [--demo]
-  xx-player --gen-test-media <папка>    создать синтетическую медиатеку (FLAC/WAV)
-  xx-player --check-playback <файл>...  проверка воспроизведения без TUI (пауза, seek, смена трека)
-  xx-player --list-devices              список устройств вывода
+  xx-player --gen-test-media <dir>      {}
+  xx-player --check-playback <file>...  {}
+  xx-player --list-devices              {}
 
-Переменная XX_PLAYER_HOME переопределяет каталоги настроек и данных.";
+XX_PLAYER_HOME {}",
+        t("cli_about"),
+        t("cli_usage"),
+        t("cli_media"),
+        t("cli_check"),
+        t("cli_devices"),
+        t("cli_home")
+    )
+}
 
 fn main() {
     if let Err(e) = real_main() {
@@ -44,7 +60,7 @@ fn real_main() -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!("{HELP}");
+                println!("{}", cli_help());
                 return Ok(());
             }
             "-V" | "--version" => {
@@ -57,7 +73,7 @@ fn real_main() -> Result<()> {
                 let dir = args
                     .get(i + 1)
                     .map(PathBuf::from)
-                    .ok_or_else(|| anyhow::anyhow!("укажите папку"))?;
+                    .ok_or_else(|| anyhow::anyhow!("specify a folder"))?;
                 let made = testgen::generate_demo_library(&dir)?;
                 for p in made {
                     println!("{}", p.display());
@@ -74,7 +90,7 @@ fn real_main() -> Result<()> {
                 let files: Vec<PathBuf> = args[i + 1..].iter().map(PathBuf::from).collect();
                 return check_playback(&files);
             }
-            other => bail!("неизвестный аргумент: {other}\n\n{HELP}"),
+            other => bail!("unknown argument: {other}\n\n{}", cli_help()),
         }
         i += 1;
     }
@@ -90,7 +106,7 @@ fn check_playback(files: &[PathBuf]) -> Result<()> {
     use std::sync::atomic::Ordering;
 
     if files.is_empty() {
-        bail!("укажите хотя бы один файл");
+        bail!("specify at least one file");
     }
     let shared = Arc::new(audio::dsp::Shared::default());
     shared.volume.store(0.3);
@@ -103,12 +119,12 @@ fn check_playback(files: &[PathBuf]) -> Result<()> {
                     println!("  start: {}", p.display());
                     return Ok(());
                 }
-                Ok(EngineEvent::Error { message, .. }) => bail!("ошибка: {message}"),
+                Ok(EngineEvent::Error { message, .. }) => bail!("error: {message}"),
                 Ok(EngineEvent::Notice(m)) => println!("  note: {m}"),
                 _ => {}
             }
         }
-        bail!("трек не стартовал за 5 с")
+        bail!("playback did not start within 5 seconds")
     };
     let mut ok = true;
     let mut check = |name: &str, cond: bool, detail: String| {
@@ -198,6 +214,6 @@ fn check_playback(files: &[PathBuf]) -> Result<()> {
     if ok {
         Ok(())
     } else {
-        bail!("есть проваленные проверки")
+        bail!("some playback checks failed")
     }
 }

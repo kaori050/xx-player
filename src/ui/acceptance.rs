@@ -58,12 +58,152 @@ fn album_flac(dir: &Path, name: &str, rate: u32, bits: u32, title: &str, cover: 
     p
 }
 
+#[test]
+fn diagnostics_live_pcm_transport_and_navigation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.set_language(crate::i18n::Lang::Ru);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::F(3));
+    assert_eq!(app.screen, Screen::Diagnostics);
+    let idle = render(&mut app, 90, 23);
+    assert!(
+        idle.contains("устройство не открыто") && idle.contains("Кэш обложек"),
+        "{idle}"
+    );
+    key(&mut app, KeyCode::F(3));
+    assert_eq!(app.screen, Screen::Main);
+    let file = album_flac(dir.path(), "track.flac", 48000, 16, "Test", true);
+    app.queue.push(file);
+    app.play_index(0);
+    key(&mut app, KeyCode::Char('v'));
+    key(&mut app, KeyCode::Char('ь'));
+    app.more_menu = keys::MORE_ITEMS
+        .iter()
+        .position(|i| matches!(i, keys::MoreItem::Diagnostics));
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Diagnostics);
+    wait_for(&mut app, "заполнение PCM", 5, |a| {
+        a.status
+            .output
+            .as_ref()
+            .and_then(|out| a.diagnostics.buffer_ms(out))
+            .is_some_and(|(used, cap)| used > 100.0 && used <= cap && (cap - 750.0).abs() < 0.01)
+    });
+    let active = render(&mut app, 100, 25);
+    for word in ["Аудиобуфер PCM", "750 мс", "CPU", "FPS", "До открытия", "48000 Hz"] {
+        assert!(active.contains(word), "{active}");
+    }
+    key(&mut app, KeyCode::Char(' '));
+    wait_for(&mut app, "пауза", 4, |a| a.status.state == PlayState::Paused);
+    wait_for(&mut app, "замер CPU", 4, |a| {
+        a.diagnostics
+            .current
+            .is_some_and(|sample| sample.cpu.is_some_and(|v| v.is_finite() && v >= 0.0))
+    });
+    app.set_language(crate::i18n::Lang::En);
+    for (w, h) in [(100, 28), (42, 12), (20, 5), (1, 1)] {
+        let screen = render(&mut app, w, h);
+        assert!(!screen.contains("⟨?⟩"));
+        if w >= 42 {
+            assert!(screen.contains("Paused") && screen.contains("Diagnostics"), "{screen}");
+        }
+    }
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen, Screen::Mini);
+}
+
+#[test]
+fn cue_lyrics_favorites_history_sleep_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("music");
+    let file = album_flac(&root, "Диск.flac", 44100, 24, "Образ", false);
+    std::fs::write(root.join("Другое название.CUE"),
+        "PERFORMER \"Группа\"\nTITLE \"Альбом\"\nFILE \"Диск.wav\" WAVE\nTRACK 01 AUDIO\nTITLE \"Первая\"\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nTITLE \"Вторая\"\nINDEX 00 00:01:30\nINDEX 01 00:01:37\n").unwrap();
+    std::fs::write(
+        file.with_extension("lrc"),
+        "[00:00] Начало\n[00:01.49] Вторая строка\n[00:03.70] Конец",
+    )
+    .unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.add_root(&root);
+    app.screen = Screen::Main;
+    wait_scan(&mut app, 2);
+    assert_eq!(app.tracks.len(), 2);
+    assert_eq!(app.tracks[1].title, "Вторая");
+    assert_eq!(app.tracks[1].artist, "Группа");
+    let first = app.tracks[0].path.clone();
+    let second = app.tracks[1].path.clone();
+    let decode = |p: &Path| {
+        let mut dec = crate::audio::decoder::Decoder::open(p).unwrap();
+        let mut samples = Vec::new();
+        while let Some(data) = dec.next_block().unwrap() {
+            samples.extend_from_slice(data)
+        }
+        samples
+    };
+    let all = decode(&file);
+    let mut parts = decode(&first);
+    assert_eq!(parts.len(), 112 * 588 * 2);
+    parts.extend(decode(&second));
+    assert!(all == parts, "стык должен быть точным до сэмпла");
+    let mut dec = crate::audio::decoder::Decoder::open(&second).unwrap();
+    dec.seek(0.5).unwrap();
+    let data = dec.next_block().unwrap().unwrap();
+    let index = (112 * 588 + 22050) * 2;
+    assert!(data == &all[index..index + data.len()]);
+    app.push_nav(Nav::AllTracks);
+    key(&mut app, KeyCode::Char('р'));
+    assert!(app.favorites.contains(&first));
+    key(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "старт", 5, |a| {
+        a.status.path.as_ref() == Some(&first) && a.engine.position() > 0.04
+    });
+    key(&mut app, KeyCode::Char('н'));
+    assert_eq!(app.screen, Screen::Lyrics);
+    assert!(render(&mut app, 100, 30).contains("Начало"));
+    wait_for(&mut app, "переход внутри FLAC", 5, |a| {
+        a.status.path.as_ref() == Some(&second) && a.engine.position() > 0.1
+    });
+    assert_eq!(app.current, Some(1));
+    assert!(render(&mut app, 100, 30).contains("Вторая строка"));
+    let i = app.lyrics.active(app.engine.position()).unwrap();
+    assert_eq!(app.lyrics.lines[i].1, "Вторая строка");
+    for min in ["15", "0", "1"] {
+        key(&mut app, KeyCode::Char('е'));
+        type_text(&mut app, min);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.sleep_until.is_some(), min != "0");
+    }
+    app.sleep_until = Some(Instant::now());
+    wait_for(&mut app, "таймер", 5, |a| a.status.state == PlayState::Paused);
+    assert!(app.sleep_until.is_none());
+    assert!(app.engine.position() > 0.0);
+    app.shutdown();
+    drop(app);
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    wait_for(&mut app, "восстановление", 5, |a| {
+        a.status.state == PlayState::Paused
+    });
+    assert_eq!(app.status.path.as_ref(), Some(&second));
+    assert!(app.sleep_until.is_none());
+    assert!(app.favorites.contains(&first));
+    app.push_nav(Nav::Recent);
+    assert_eq!(app.items().len(), 2);
+    assert!(app.items()[0].label.contains("Вторая"));
+    app.push_nav(Nav::Favorites);
+    assert_eq!(app.items().len(), 1);
+    key(&mut app, KeyCode::Char('h'));
+    assert!(app.items().is_empty());
+}
+
 /// Полный путь: создать папку → добавить FLAC с кириллицей и обложкой → F5 → найти → включить →
 /// EQ → цвет и оформление → мини-режим → пауза → демо → перезапуск с восстановлением очереди.
 #[test]
 fn full_user_path_on_synthetic_album() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.set_language(crate::i18n::Lang::Ru);
     assert_eq!(app.screen, Screen::AddRoot { first_run: true });
 
     // 3 — «Создать папку»: поле заполнено путём по умолчанию, Ctrl+U очищает его.
@@ -261,6 +401,7 @@ fn empty_folder_and_missing_folder() {
     let empty = dir.path().join("пусто");
     std::fs::create_dir_all(&empty).unwrap();
     let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.set_language(crate::i18n::Lang::Ru);
     app.add_root(&empty);
     wait_for(&mut app, "скан пустой папки", 10, |a| !a.scanning());
     app.screen = Screen::Main;
@@ -288,6 +429,7 @@ fn no_graphics_terminal_all_image_modes_and_resize() {
     assert_eq!(art::choose_backend(ImageMode::Auto, None), art::Backend::Halfblocks);
     let dir = tempfile::tempdir().unwrap();
     let mut app = library_app(dir.path());
+    app.set_language(crate::i18n::Lang::Ru);
     assert!(app.art.detected().is_none(), "в тестах графика не запрашивается");
     let p = app
         .tracks
@@ -414,6 +556,159 @@ fn sample_rates_through_fixed_48k_device_are_resampled_and_labelled() {
         assert!((0.1..1.0).contains(&d), "{rate}: позиция прошла {d:.3} с за 0.3 с");
     }
     h.send(Command::Shutdown);
+}
+
+#[test]
+fn gapless_null_output_preserves_exact_join_with_and_without_resampling() {
+    use crate::audio::EngineEvent;
+    use ringbuf::traits::{Consumer, Observer};
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.flac");
+    let b = dir.path().join("b.flac");
+    let frames = 14321;
+    testgen::write_flac(&a, 44_100, 16, 1, &vec![0.4; frames], &[]).unwrap();
+    testgen::write_flac(&b, 44_100, 24, 1, &vec![-0.4; 44100], &[]).unwrap();
+    for (device, rate) in [("xx:null", 44100), ("xx:null@48000", 48000)] {
+        let shared = Arc::new(Shared::default());
+        shared.direct.store(true, Ordering::Relaxed);
+        let h = EngineHandle::spawn(shared.clone(), Some(device.into()));
+        h.send(Command::Load {
+            path: a.clone(),
+            start_secs: 0.0,
+            paused: false,
+        });
+        h.send(Command::Prepare(Some(b.clone())));
+        let mut analysis = None;
+        let mut buffers = Vec::new();
+        let mut starts = 0;
+        loop {
+            match h.events.recv_timeout(Duration::from_secs(4)).unwrap() {
+                EngineEvent::PlaybackBuffer(Some(buffer)) => buffers.push(buffer),
+                EngineEvent::AnalysisRing(ring) => {
+                    assert!(analysis.is_none(), "устройство переоткрыто");
+                    analysis = Some(ring);
+                }
+                EngineEvent::Started(_) => starts += 1,
+                EngineEvent::Advanced { from, path } => {
+                    assert_eq!(from, a);
+                    assert_eq!(path, b);
+                    break;
+                }
+                EngineEvent::Error { message, .. } => panic!("{message}"),
+                EngineEvent::Ended(_) => panic!("зазор между треками"),
+                _ => {}
+            }
+        }
+        assert_eq!(starts, 1);
+        assert_eq!(buffers.len(), 2);
+        assert_eq!(buffers[0].occupied_len(), 0);
+        assert!(buffers[1].occupied_len() > 0);
+        assert_eq!(h.status().path.as_ref(), Some(&b));
+        assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.flush_gen.load(Ordering::Relaxed), 1);
+        let boundary = (frames * rate + 22050) / 44100;
+        let mut samples = vec![0.0; boundary + 256];
+        let mut ring = analysis.unwrap();
+        let start = Instant::now();
+        let mut n = 0;
+        while n < samples.len() && start.elapsed() < Duration::from_secs(2) {
+            n += ring.pop_slice(&mut samples[n..]);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(n, samples.len());
+        assert!(samples[boundary - 256..boundary].iter().all(|&x| x > 0.1));
+        assert!(samples[boundary..].iter().all(|&x| x < -0.1));
+        assert!(h.position() < 0.3);
+    }
+}
+
+#[test]
+fn gapless_respects_changed_queue_seek_pause_and_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<_> = (0..3)
+        .map(|i| {
+            let p = dir.path().join(format!("{i}.flac"));
+            testgen::write_flac_sine(&p, 44100, 16, 2, 0.65, 220.0 + 100.0 * i as f64, &[]).unwrap();
+            p
+        })
+        .collect();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.screen = Screen::Main;
+    app.queue = files.clone();
+    app.play_index(0);
+    wait_for(&mut app, "первый трек", 4, |a| a.engine.position() > 0.12);
+    app.toggle_pause();
+    wait_for(&mut app, "пауза", 4, |a| a.status.state == PlayState::Paused);
+    app.engine.send(Command::Seek(0.0));
+    app.remove_queue_entry(1);
+    app.toggle_pause();
+    wait_for(&mut app, "обновлённая очередь", 4, |a| {
+        a.current == Some(1)
+    });
+    assert_eq!(app.status.path.as_ref(), Some(&files[2]));
+    assert_eq!(app.queue, vec![files[0].clone(), files[2].clone()]);
+    key(&mut app, KeyCode::Char('r'));
+    wait_for(&mut app, "повтор очереди", 4, |a| a.current == Some(0));
+    assert_eq!(app.status.path.as_ref(), Some(&files[0]));
+    key(&mut app, KeyCode::Char('r'));
+    wait_for(&mut app, "середина трека", 4, |a| {
+        a.engine.position() > 0.35
+    });
+    wait_for(&mut app, "повтор одного трека", 4, |a| {
+        a.engine.position() < 0.25
+    });
+    assert_eq!(app.current, Some(0));
+    assert_eq!(app.status.path.as_ref(), Some(&files[0]));
+    assert_eq!(app.shared.flush_gen.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[test]
+fn gapless_manual_next_uses_prepared_track_and_preserves_shuffle_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.screen = Screen::Main;
+    for i in 0..2 {
+        let p = dir.path().join(format!("{i}.flac"));
+        testgen::write_flac_sine(&p, 48000, 16, 2, 1.5, 400.0 + i as f64, &[]).unwrap();
+        app.queue.push(p);
+    }
+    key(&mut app, KeyCode::Char('z'));
+    app.play_index(0);
+    wait_for(&mut app, "предзагрузка", 4, |a| a.engine.position() > 0.25);
+    key(&mut app, KeyCode::Char('n'));
+    wait_for(&mut app, "ручное переключение", 4, |a| {
+        a.status.path.as_ref() == a.queue.get(1) && a.engine.position() > 0.65
+    });
+    assert_eq!(app.current, Some(1));
+    assert_eq!(app.shared.underruns.load(std::sync::atomic::Ordering::Relaxed), 0);
+    key(&mut app, KeyCode::Char('p'));
+    wait_for(&mut app, "возврат из истории", 4, |a| {
+        a.status.path.as_ref() == a.queue.first()
+    });
+    assert_eq!(app.current, Some(0));
+}
+
+#[test]
+fn gapless_rate_change_reopens_native_output_and_keeps_queue_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.screen = Screen::Main;
+    for (name, rate) in [("first", 44100), ("second", 96000)] {
+        let p = dir.path().join(format!("{name}.flac"));
+        testgen::write_flac_sine(&p, rate, 16, 2, 0.65, 440.0, &[]).unwrap();
+        app.queue.push(p);
+    }
+    app.play_index(0);
+    wait_for(&mut app, "смена частоты", 5, |a| {
+        a.status.path.as_ref() == a.queue.get(1) && a.engine.position() > 0.1
+    });
+    assert_eq!(app.current, Some(1));
+    assert_eq!(app.status.output.as_ref().unwrap().sample_rate, 96000);
+    wait_for(&mut app, "конец очереди", 4, |a| {
+        a.status.state == PlayState::Stopped
+    });
 }
 
 // ------------------------------------------------------------------ поиск и Enter

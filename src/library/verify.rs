@@ -38,25 +38,28 @@ impl VerifyReport {
     pub fn hires(&self) -> bool {
         !self.upsampled() && (self.bits().unwrap_or(0) > 16 || self.sample_rate > 48_000)
     }
-    pub fn summary(&self) -> String {
+    pub fn summary(&self, lang: crate::i18n::Lang) -> String {
+        use crate::i18n::tr;
         let mut s = format!(
-            "{} · {} Hz · {} бит (заявлено {}) · {} кан.",
+            "{} · {} Hz · {} {} ({} {}) · {} {}",
             self.codec,
             self.sample_rate,
             self.effective_bits.map(|b| b.to_string()).unwrap_or_else(|| "?".into()),
-            self.declared_bits
-                .map(|b| b.to_string())
-                .unwrap_or_else(|| "не указано".into()),
-            self.channels
+            tr(lang, "bit"),
+            tr(lang, "declared"),
+            self.declared_bits.map(|b| b.to_string()).unwrap_or_else(|| "?".into()),
+            self.channels,
+            tr(lang, "ch")
         );
         if let Some(f) = self.upsampled_from {
-            s.push_str(&format!(" · вероятен апсемплинг с {:.1} кГц", f as f32 / 1000.0));
+            s.push_str(&format!(
+                " · {} ({:.1} kHz)",
+                tr(lang, "possible_upsampling"),
+                f as f32 / 1000.0
+            ));
         }
-        s.push_str(if self.hires() {
-            " · Hi-Res подтверждён"
-        } else {
-            " · не Hi-Res"
-        });
+        s.push_str(" · ");
+        s.push_str(tr(lang, if self.hires() { "confirmed_hires" } else { "not_hires" }));
         s
     }
 }

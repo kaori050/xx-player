@@ -4,7 +4,7 @@
 //! и не делает I/O: только атомики, заранее выделенные буферы и кольцевые очереди.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
@@ -33,6 +33,14 @@ impl AtomicF32 {
     }
 }
 
+// Только движок пишет в запасной буфер. Callback получает его после публикации READY.
+// Смену трека и отмену выбирает один CAS: старые данные никогда не подмешиваются к новым.
+pub(super) const EMPTY: u8 = 0;
+pub(super) const READY: u8 = 1;
+pub(super) const DISCARD: u8 = 2;
+pub(super) const SWITCHING: u8 = 3;
+pub(super) const SWITCHED: u8 = 4;
+
 /// Состояние, разделяемое UI, движком и callback.
 pub struct Shared {
     pub paused: AtomicBool,
@@ -42,6 +50,8 @@ pub struct Shared {
     pub limiter: AtomicBool,
     /// Предусиление DSP в дБ: ReplayGain + ручное + авто (считается вне callback).
     pub pre_gain_db: AtomicF32,
+    pub next_gain_db: AtomicF32,
+    pub(super) boundary: AtomicU8,
     pub eq: EqParams,
 
     /// Сброс буферов: движок увеличивает `flush_gen`, callback очищает очередь и отвечает `flush_ack`.
@@ -75,6 +85,8 @@ impl Default for Shared {
             direct: AtomicBool::new(false),
             limiter: AtomicBool::new(true),
             pre_gain_db: AtomicF32::new(0.0),
+            next_gain_db: AtomicF32::new(0.0),
+            boundary: AtomicU8::new(EMPTY),
             eq: EqParams::default(),
             flush_gen: AtomicU64::new(0),
             flush_ack: AtomicU64::new(0),
@@ -162,6 +174,7 @@ impl Limiter {
 /// Состояние callback: всё выделено заранее при создании потока.
 pub struct CallbackState {
     pub cons: HeapCons<f32>,
+    spare: HeapCons<f32>,
     pub analysis: HeapProd<f32>,
     pub shared: Arc<Shared>,
     pub eq: EqProcessor,
@@ -169,6 +182,8 @@ pub struct CallbackState {
     pub scratch: Vec<f32>,
     pub mono: Vec<f32>,
     pub channels: usize,
+    /// Фиксируется при создании потока, чтобы смена настроек не затронула уже открытый вывод.
+    pub(super) bit_perfect: bool,
     seen_flush: u64,
     gain: f32,
     pause_gain: f32,
@@ -180,6 +195,7 @@ pub const SCRATCH_FRAMES: usize = 8192;
 impl CallbackState {
     pub fn new(
         cons: HeapCons<f32>,
+        spare: HeapCons<f32>,
         analysis: HeapProd<f32>,
         shared: Arc<Shared>,
         channels: usize,
@@ -191,12 +207,14 @@ impl CallbackState {
         let paused = shared.paused.load(Ordering::Relaxed);
         Self {
             cons,
+            spare,
             analysis,
             eq,
             limiter: Limiter::new(sample_rate),
             scratch: vec![0.0; SCRATCH_FRAMES * channels.max(1)],
             mono: vec![0.0; SCRATCH_FRAMES],
             channels: channels.max(1),
+            bit_perfect: false,
             seen_flush,
             gain: 1.0,
             pause_gain: if paused { 0.0 } else { 1.0 },
@@ -216,29 +234,46 @@ impl CallbackState {
         if flush_id != self.seen_flush {
             let n = self.cons.occupied_len();
             self.cons.skip(n);
+            self.spare.skip(self.spare.occupied_len());
+            sh.boundary.store(EMPTY, Ordering::Release);
             self.eq.reset();
             self.limiter.reset();
             sh.frames_played.store(0, Ordering::Relaxed);
             self.seen_flush = flush_id;
             sh.flush_ack.store(flush_id, Ordering::Release);
         }
+        if sh.boundary.load(Ordering::Acquire) == DISCARD {
+            self.spare.skip(self.spare.occupied_len());
+            sh.boundary.store(EMPTY, Ordering::Release);
+        }
 
         let paused = sh.paused.load(Ordering::Relaxed);
-        if paused && self.pause_gain <= 0.0 {
+        if paused && (self.bit_perfect || self.pause_gain <= 0.0) {
             out.fill(0.0);
             return;
         }
 
-        let direct = sh.direct.load(Ordering::Relaxed);
-        let target_gain = if direct {
-            1.0
-        } else {
-            sh.volume.load().clamp(0.0, 1.0) * db_to_lin(sh.pre_gain_db.load())
-        };
-
+        let direct = self.bit_perfect || sh.direct.load(Ordering::Relaxed);
         let mut offset = 0;
         while offset < out.len() {
-            let len = (out.len() - offset).min(self.scratch.len());
+            let mut len = (out.len() - offset).min(self.scratch.len());
+            if !paused && sh.boundary.load(Ordering::Acquire) == READY {
+                let remaining = self.cons.occupied_len();
+                if remaining > 0 {
+                    // Доводим DSP до границы, даже если она внутри блока устройства.
+                    len = len.min(remaining);
+                } else if sh
+                    .boundary
+                    .compare_exchange(READY, SWITCHING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    std::mem::swap(&mut self.cons, &mut self.spare);
+                    sh.base_pos.store(0, Ordering::Relaxed);
+                    sh.frames_played.store(0, Ordering::Relaxed);
+                    sh.pre_gain_db.store(sh.next_gain_db.load());
+                    sh.boundary.store(SWITCHED, Ordering::Release);
+                }
+            }
             let len = len - len % ch;
             if len == 0 {
                 out[offset..].fill(0.0);
@@ -261,6 +296,7 @@ impl CallbackState {
 
             if !direct {
                 // Предусиление + громкость, плавно (без щелчков).
+                let target_gain = sh.volume.load().clamp(0.0, 1.0) * db_to_lin(sh.pre_gain_db.load());
                 let step = (target_gain - self.gain) / (len / ch).max(1) as f32;
                 for frame in block.chunks_exact_mut(ch) {
                     self.gain += step;
@@ -279,7 +315,7 @@ impl CallbackState {
             }
 
             // Пауза: плавный выход/вход.
-            if paused || self.pause_gain < 1.0 {
+            if !self.bit_perfect && (paused || self.pause_gain < 1.0) {
                 for frame in block.chunks_exact_mut(ch) {
                     if paused {
                         self.pause_gain = (self.pause_gain - self.pause_step).max(0.0);
@@ -297,7 +333,7 @@ impl CallbackState {
             for s in block.iter_mut() {
                 let a = s.abs();
                 post = post.max(a);
-                if a > 1.0 {
+                if !self.bit_perfect && a > 1.0 {
                     clipped = true;
                     *s = s.clamp(-1.0, 1.0);
                 }
@@ -340,8 +376,28 @@ mod tests {
         let shared = Arc::new(Shared::default());
         shared.paused.store(false, Ordering::Relaxed);
         shared.volume.store(1.0);
-        let cb = CallbackState::new(cons, aprod, shared.clone(), ch, 48_000);
+        let (_, spare) = HeapRb::<f32>::new(1 << 16).split();
+        let cb = CallbackState::new(cons, spare, aprod, shared.clone(), ch, 48_000);
         (prod, cb, acons, shared)
+    }
+
+    #[test]
+    fn gapless_splits_inside_callback_without_silence_or_overlap() {
+        let (mut current, mut cb, _, sh) = setup(2);
+        sh.direct.store(true, Ordering::Relaxed);
+        let (mut next, spare) = HeapRb::<f32>::new(64).split();
+        cb.spare = spare;
+        current.push_slice(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+        next.push_slice(&[-0.1, -0.2, -0.3, -0.4, -0.5, -0.6]);
+        sh.base_pos.store(12.0f64.to_bits(), Ordering::Relaxed);
+        sh.boundary.store(READY, Ordering::Release);
+        let mut out = [0.0; 10];
+        cb.render(&mut out);
+        assert_eq!(out, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, -0.1, -0.2, -0.3, -0.4]);
+        assert_eq!(sh.boundary.load(Ordering::Acquire), SWITCHED);
+        assert_eq!(sh.frames_played.load(Ordering::Relaxed), 2);
+        assert_eq!(sh.base_pos.load(Ordering::Relaxed), 0);
+        assert_eq!(sh.underruns.load(Ordering::Relaxed), 0);
     }
 
     #[test]

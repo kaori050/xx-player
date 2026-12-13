@@ -46,14 +46,15 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::tr;
         match self {
             Backend::Graphics(ProtocolType::Kitty) => "Kitty",
             Backend::Graphics(ProtocolType::Sixel) => "Sixel",
             Backend::Graphics(ProtocolType::Iterm2) => "iTerm2",
-            Backend::Graphics(ProtocolType::Halfblocks) | Backend::Halfblocks => "полублоки",
-            Backend::Text => "текст",
-            Backend::Off => "выкл",
+            Backend::Graphics(ProtocolType::Halfblocks) | Backend::Halfblocks => tr(lang, "img_halfblocks"),
+            Backend::Text => tr(lang, "img_text"),
+            Backend::Off => tr(lang, "off"),
         }
     }
     /// Перерисовка мерцает (картинка передаётся заново при каждом изменении).
@@ -473,6 +474,21 @@ impl Art {
         self.vinyl.as_ref().map(|v| v.bytes).unwrap_or(0)
     }
 
+    pub fn poll_vinyl(&mut self) -> bool {
+        let Some(worker) = &self.worker else { return false };
+        let mut changed = false;
+        while let Ok(done) = worker.rx.try_recv() {
+            if done.id == self.vinyl_job
+                && let Some(v) = &mut self.vinyl
+            {
+                v.frames = Some(done.frames);
+                v.bytes = done.bytes;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn vinyl_frame_count(&self) -> usize {
         match self.vinyl.as_ref().and_then(|v| v.frames.as_ref()) {
             Some(VinylFrames::Pixels(p)) => p.len(),
@@ -679,14 +695,7 @@ impl Art {
                 bytes: 0,
             });
         }
-        while let Ok(done) = self.worker.as_ref().unwrap().rx.try_recv() {
-            if done.id == self.vinyl_job
-                && let Some(v) = &mut self.vinyl
-            {
-                v.frames = Some(done.frames);
-                v.bytes = done.bytes;
-            }
-        }
+        self.poll_vinyl();
         let n = self.frames_len();
         let idx = if n == 0 || !animated {
             0

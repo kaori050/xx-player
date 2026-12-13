@@ -16,6 +16,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use crate::i18n::{Lang, tr};
 use matching::Version;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -30,9 +31,9 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            Source::Local => "Медиатека",
+            Source::Local => tr(lang, "library"),
             Source::MusicBrainz => "MusicBrainz",
             Source::Jamendo => "Jamendo",
             Source::Qobuz => "Qobuz",
@@ -99,23 +100,21 @@ impl Quality {
     pub fn hires(&self) -> bool {
         self.confirmed && !self.upsampled && (self.bits.unwrap_or(0) > 16 || self.rate.unwrap_or(0) > 48_000)
     }
-    pub fn describe(&self) -> String {
+    pub fn describe(&self, lang: Lang) -> String {
         let fmt = match self.flac {
             Some(true) => "FLAC",
-            Some(false) => "не FLAC",
-            None => "формат не указан",
+            Some(false) => tr(lang, "not_flac"),
+            None => tr(lang, "fmt_unknown"),
         };
-        let bits = self
-            .bits
-            .map(|b| format!("{b} бит"))
-            .unwrap_or_else(|| "бит не указано".into());
+        let bits = self.bits.map(|b| b.to_string()).unwrap_or_else(|| "?".into());
         let rate = self
             .rate
-            .map(|r| format!("{:.1} кГц", r as f32 / 1000.0))
-            .unwrap_or_else(|| "кГц не указано".into());
-        let mut s = format!("{fmt} · {bits} · {rate}");
+            .map(|r| format!("{:.1}", r as f32 / 1000.0))
+            .unwrap_or_else(|| "?".into());
+        let mut s = format!("{fmt} · {bits} {} · {rate} kHz", tr(lang, "bit"));
         if self.upsampled {
-            s.push_str(" · апсемплинг");
+            s.push_str(" · ");
+            s.push_str(tr(lang, "upsampled"));
         }
         s
     }
@@ -188,25 +187,27 @@ impl SearchResult {
     }
 
     /// Видимые статусы.
-    pub fn statuses(&self) -> Vec<&'static str> {
-        let mut v = vec![];
-        match self.availability {
-            Availability::Purchase => v.push("покупка"),
-            Availability::Free => v.push("бесплатно"),
-            Availability::PriceUnknown => v.push("цена не указана"),
-            Availability::External => v.push("внешний поиск"),
-            Availability::Local => v.push("в медиатеке"),
-        }
+    pub fn statuses(&self, lang: Lang) -> Vec<&'static str> {
+        let mut v = vec![tr(
+            lang,
+            match self.availability {
+                Availability::Purchase => "flac_price_paid",
+                Availability::Free => "flac_price_free",
+                Availability::PriceUnknown => "price_unknown",
+                Availability::External => "external_search",
+                Availability::Local => "in_library",
+            },
+        )];
         if !self.quality.confirmed {
-            v.push("качество не указано");
+            v.push(tr(lang, "quality_unknown"));
         } else if self.quality.confirmed_flac() {
-            v.push("FLAC подтверждён");
+            v.push(tr(lang, "confirmed_flac"));
         }
         if self.quality.hires() {
             v.push("Hi-Res");
         }
         if self.quality.upsampled {
-            v.push("апсемплинг");
+            v.push(tr(lang, "upsampled"));
         }
         v
     }

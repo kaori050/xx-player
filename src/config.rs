@@ -122,6 +122,7 @@ impl Default for EqSettings {
 #[serde(default)]
 pub struct VisualSettings {
     pub bands: usize,
+    /// 0 — Auto, иначе ручной лимит от 5 до 60.
     pub fps: u32,
     pub reduce_motion: bool,
 }
@@ -130,7 +131,7 @@ impl Default for VisualSettings {
     fn default() -> Self {
         Self {
             bands: 24,
-            fps: 30,
+            fps: 0,
             reduce_motion: false,
         }
     }
@@ -143,13 +144,37 @@ pub enum ColorScheme {
     Cyan,
     Green,
     Black,
+    Pink,
+    Red,
+    Purple,
+    ElectricBlue,
+    Mint,
+    Amber,
+    Tangerine,
+    Lime,
+}
+
+impl ColorScheme {
+    pub const ALL: &'static [Self] = &[
+        Self::Cyan,
+        Self::Green,
+        Self::Black,
+        Self::Pink,
+        Self::Red,
+        Self::Purple,
+        Self::ElectricBlue,
+        Self::Mint,
+        Self::Amber,
+        Self::Tangerine,
+        Self::Lime,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutStyle {
-    #[default]
     Vinyl,
+    #[default]
     Hifi,
     Minimal,
 }
@@ -272,7 +297,7 @@ impl Default for LibrarySettings {
     }
 }
 
-pub const CONFIG_VERSION: u32 = 3;
+pub const CONFIG_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -282,6 +307,8 @@ pub struct Settings {
     pub volume: f32,
     /// Идентификатор устройства CPAL; `None` — устройство по умолчанию.
     pub device: Option<String>,
+    pub wasapi_exclusive: bool,
+    pub bit_perfect: bool,
     pub output_mode: OutputMode,
     pub replaygain: ReplayGainMode,
     pub limiter: bool,
@@ -301,9 +328,11 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             config_version: CONFIG_VERSION,
-            language: Lang::Ru,
+            language: Lang::default(),
             volume: 0.8,
             device: None,
+            wasapi_exclusive: false,
+            bit_perfect: false,
             output_mode: OutputMode::Dsp,
             replaygain: ReplayGainMode::Off,
             limiter: true,
@@ -333,6 +362,10 @@ impl Settings {
         if warn.is_some() {
             let backup = path.with_extension("toml.corrupt");
             let _ = fs::copy(path, &backup);
+        }
+        // Первый запуск с Auto. Ручные ограничения 5–25 и 35–55 сохраняются.
+        if s.config_version < 4 && matches!(s.visual.fps, 30 | 60) {
+            s.visual.fps = 0;
         }
         s.sanitize();
         s.config_version = CONFIG_VERSION;
@@ -404,13 +437,16 @@ impl Settings {
     }
 
     pub fn sanitize(&mut self) {
+        self.bit_perfect &= cfg!(windows);
         self.volume = self.volume.clamp(0.0, 1.0);
         for g in &mut self.eq.gains_db {
             *g = crate::audio::eq::quantize_gain(*g);
         }
         self.eq.preamp_db = self.eq.preamp_db.clamp(-24.0, 12.0);
         self.visual.bands = self.visual.bands.clamp(4, 64);
-        self.visual.fps = self.visual.fps.clamp(5, 60);
+        if self.visual.fps != 0 {
+            self.visual.fps = self.visual.fps.clamp(5, 60);
+        }
         self.covers.cache_limit_mb = self.covers.cache_limit_mb.clamp(10, 5000);
         let c = self.network.country.trim().to_ascii_uppercase();
         self.network.country = if c.len() == 2 && c.chars().all(|x| x.is_ascii_alphabetic()) {
@@ -456,6 +492,24 @@ mod tests {
     }
 
     #[test]
+    fn default_language_and_legacy_profiles() {
+        for (text, expected) in [
+            ("", Lang::En),
+            ("language = 'ru'", Lang::Ru),
+            ("language = 'en'", Lang::En),
+            ("language = 'zh-CN'", Lang::ZhCn),
+        ] {
+            let (settings, warning) = Settings::parse_salvage(text);
+            assert!(warning.is_none());
+            assert_eq!(settings.language, expected);
+        }
+        let (settings, warning) = Settings::parse_salvage("language = 'bad'\nvolume = 0.25");
+        assert!(warning.is_some());
+        assert_eq!(settings.language, Lang::En);
+        assert_eq!(settings.volume, 0.25);
+    }
+
+    #[test]
     fn old_stage2_config_gets_new_defaults() {
         let old = "language = \"en\"\nvolume = 0.5\n[eq]\nenabled = false\n";
         let (s, warn) = Settings::parse_salvage(old);
@@ -463,6 +517,7 @@ mod tests {
         assert_eq!(s.language, Lang::En);
         assert!(!s.eq.enabled);
         assert_eq!(s.appearance, AppearanceSettings::default());
+        assert_eq!(s.appearance.layout, LayoutStyle::Hifi);
         assert_eq!(s.network.country, "FR");
     }
 
@@ -474,7 +529,7 @@ mod tests {
         assert!(w.contains("limiter") && w.contains("appearance.layout"), "{w}");
         assert_eq!(s.volume, 0.4);
         assert_eq!(s.appearance.color, ColorScheme::Green);
-        assert_eq!(s.appearance.layout, LayoutStyle::Vinyl);
+        assert_eq!(s.appearance.layout, LayoutStyle::Hifi);
     }
 
     #[test]
@@ -498,7 +553,7 @@ mod tests {
         let p = dir.path().join("settings.toml");
         let mut s = Settings::default();
         s.appearance.color = ColorScheme::Green;
-        s.appearance.layout = LayoutStyle::Hifi;
+        s.appearance.layout = LayoutStyle::Vinyl;
         s.network.enabled = true;
         s.hotkeys.insert("next".into(), "ctrl+right".into());
         s.save(&p).unwrap();

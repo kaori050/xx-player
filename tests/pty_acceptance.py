@@ -18,6 +18,9 @@ CSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][0-9A-B]")
 S = sys.argv[1]; BIN = sys.argv[2]; MEDIA = sys.argv[3]
 HOME = S + "/xxh5"
 shutil.rmtree(HOME, ignore_errors=True)
+os.makedirs(os.path.join(HOME, "config"), exist_ok=True)
+with open(os.path.join(HOME, "config", "settings.toml"), "w", encoding="utf-8") as cfg:
+    cfg.write('language = "ru"\n')
 ROOT = S + "/Моя музыка"
 shutil.rmtree(ROOT, ignore_errors=True)
 

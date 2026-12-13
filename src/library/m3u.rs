@@ -39,7 +39,11 @@ pub fn export(m3u_path: &Path, items: &[ExportItem]) -> Result<()> {
     let base = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
     let mut text = String::from("#EXTM3U\n");
     for it in items {
-        let rel = relative_path(&base, it.path).unwrap_or_else(|| it.path.to_path_buf());
+        if let Some(part) = super::cue::Segment::parse(it.path) {
+            text.push_str(&format!("#XX-CUE:{}-{}\n", part.start, part.end.unwrap_or(0)));
+        }
+        let file = super::cue::source(it.path);
+        let rel = relative_path(&base, file).unwrap_or_else(|| file.to_path_buf());
         let rel = rel.to_string_lossy().replace('\\', "/");
         text.push_str(&format!(
             "#EXTINF:{},{}\n{}\n",
@@ -59,16 +63,24 @@ pub fn import(m3u_path: &Path) -> Result<(Vec<PathBuf>, Vec<String>)> {
     let base = m3u_path.parent().unwrap_or(Path::new("."));
     let mut ok = Vec::new();
     let mut missing = Vec::new();
+    let mut segment = None;
     for line in text.lines() {
         let line = line.trim();
+        if let Some(range) = line.strip_prefix("#XX-CUE:") {
+            segment = super::cue::Segment::from_range(range);
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let line = line.strip_prefix("file://").unwrap_or(line);
         let p = PathBuf::from(line.replace('\\', std::path::MAIN_SEPARATOR_STR));
         let full = if p.is_absolute() { p } else { base.join(p) };
-        match fs::canonicalize(&full) {
-            Ok(c) if c.is_file() => ok.push(c),
+        let part = segment.take();
+        match (fs::canonicalize(&full), part) {
+            (Ok(c), Some(segment)) if c.is_file() && c.extension().is_some_and(|e| e.eq_ignore_ascii_case("flac")) => {
+                ok.push(segment.key(&c))
+            }
+            (Ok(c), _) if c.is_file() => ok.push(c),
             _ => missing.push(line.to_string()),
         }
     }

@@ -20,8 +20,8 @@ use crate::audio::{Command, EngineEvent, EngineHandle, PlayState, Status};
 use crate::config::{LibraryFilter, OutputMode, Paths, ReplayGainMode, Settings, StartupMode};
 use crate::cover::{CoverCommand, CoverJob, CoverResult, CoverService};
 use crate::i18n::{Lang, tr};
-use crate::library::scan::{ScanEvent, ScanJob, Scanner};
-use crate::library::{Library, Playlist, Root, Track, m3u};
+use crate::library::scan::{ScanEvent, ScanJob, Scanner, TrackIndex};
+use crate::library::{Library, Playlist, Root, Track, import, m3u};
 use crate::session::{Repeat, Session};
 use crate::ui::art::Art;
 use crate::ui::input::TextInput;
@@ -39,6 +39,8 @@ pub fn expand_tilde(s: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {
+    Diagnostics,
+    Lyrics,
     /// Добавление папки с музыкой (первый запуск или из настроек).
     AddRoot {
         first_run: bool,
@@ -56,6 +58,8 @@ pub enum Screen {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Nav {
     Home,
+    Favorites,
+    Recent,
     Artists,
     Albums { artist: Option<String> },
     AlbumTracks { artist: String, album: String },
@@ -91,6 +95,7 @@ pub struct Level {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PromptKind {
+    Sleep,
     AddRootPath,
     CreateFolder,
     NewPlaylist { add: Vec<PathBuf> },
@@ -147,22 +152,33 @@ pub struct App {
     pub lib: Library,
     pub tracks: Vec<Track>,
     pub by_path: HashMap<PathBuf, usize>,
+    counts: (usize, usize, usize),
     pub playlists: Vec<Playlist>,
     pub roots: Vec<Root>,
 
     pub queue: Vec<PathBuf>,
     pub current: Option<usize>,
+    planned_next: Option<usize>,
     pub shuffle: bool,
     pub repeat: Repeat,
     history: Vec<usize>,
+    pub favorites: HashSet<PathBuf>,
+    recent: Vec<PathBuf>,
+    pub lyrics: crate::library::lyrics::Lyrics,
+    lyrics_for: Option<PathBuf>,
+    pub sleep_until: Option<Instant>,
+    pub sleep_remaining: Option<u64>,
 
     pub engine: EngineHandle,
     pub shared: Arc<Shared>,
     pub status: Status,
+    pub diagnostics: crate::ui::diagnostics::Diagnostics,
     pub scanner: Scanner,
     pub scan_progress: Option<String>,
-    /// Задания сканеру, на которые ещё не пришёл `Idle`.
+    /// Число заявок, которые сканер ещё не подтвердил через `BatchFinished`.
     pub scan_jobs: usize,
+    import_task: Option<import::Task>,
+    pub import_progress: Option<String>,
     watcher: Option<RecommendedWatcher>,
     fs_rx: Receiver<notify::Result<notify::Event>>,
     rescan_due: Option<Instant>,
@@ -190,6 +206,7 @@ pub struct App {
     last_visual: Instant,
 
     pub screen: Screen,
+    pub mouse: crate::ui::mouse::Mouse,
     pub return_screen: Screen,
     pub levels: Vec<Level>,
     pub narrow_tab: NarrowTab,
@@ -221,7 +238,9 @@ pub struct App {
     pub meter_r: f32,
     pub truecolor: bool,
     last_session_save: Instant,
-    items_cache: Option<(u64, Nav, Vec<Item>)>,
+    pub session_dirty: bool,
+    last_position: f64,
+    items_cache: Option<(u64, Nav, Arc<[Item]>)>,
     pub generation: u64,
 }
 
@@ -232,7 +251,17 @@ impl App {
         let lib = Library::open(&paths.library_db())?;
         let shared = Arc::new(Shared::default());
         let engine = EngineHandle::spawn(shared.clone(), settings.device.clone());
-        let scanner = Scanner::spawn(paths.library_db());
+        #[cfg(windows)]
+        if settings.wasapi_exclusive {
+            engine.send(Command::SetExclusive(true));
+        }
+        #[cfg(windows)]
+        if settings.bit_perfect {
+            engine.send(Command::SetBitPerfect(true));
+        }
+        let roots = lib.roots()?;
+        let background_index = !roots.is_empty() && lib.large_index()?;
+        let scanner = Scanner::spawn(paths.library_db(), background_index);
         let (fs_tx, fs_rx) = mpsc::channel();
         let watcher = notify::recommended_watcher(fs_tx).ok();
         let session = Session::load(&paths.session_file());
@@ -248,22 +277,33 @@ impl App {
         let mut app = Self {
             paths,
             settings,
+            favorites: lib.favorites()?,
+            recent: lib.recent()?,
+            playlists: lib.playlists()?,
+            lyrics: Default::default(),
+            lyrics_for: None,
+            sleep_until: None,
+            sleep_remaining: None,
             lib,
             tracks: Vec::new(),
             by_path: HashMap::new(),
-            playlists: Vec::new(),
-            roots: Vec::new(),
-            queue: session.queue.clone(),
+            counts: (0, 0, 0),
+            roots,
+            queue: session.queue,
             current: session.current,
+            planned_next: None,
             shuffle: session.shuffle,
             repeat: session.repeat,
             history: Vec::new(),
             engine,
             shared,
             status: Status::default(),
+            diagnostics: Default::default(),
             scanner,
             scan_progress: None,
             scan_jobs: 0,
+            import_task: None,
+            import_progress: None,
             watcher,
             fs_rx,
             rescan_due: None,
@@ -287,6 +327,7 @@ impl App {
             analysis_active: false,
             last_visual: Instant::now(),
             screen: Screen::Main,
+            mouse: Default::default(),
             return_screen: Screen::Main,
             levels: vec![Level { nav: Nav::Home, sel: 0 }],
             narrow_tab: NarrowTab::Library,
@@ -316,6 +357,8 @@ impl App {
             meter_r: 0.0,
             truecolor: crate::ui::theme::detect_truecolor(),
             last_session_save: Instant::now(),
+            session_dirty: false,
+            last_position: 0.0,
             items_cache: None,
             generation: 1,
         };
@@ -325,7 +368,9 @@ impl App {
         if !key_warnings.is_empty() {
             app.notify(format!("{}: {}", app.t("key_conflict"), key_warnings.join(", ")));
         }
-        app.reload_library()?;
+        if !background_index && !app.roots.is_empty() {
+            app.apply_index(TrackIndex::read(&app.lib)?);
+        }
         app.apply_audio_settings();
         app.watch_roots();
 
@@ -343,12 +388,13 @@ impl App {
         if let Some(i) = app.current
             && let Some(p) = app.queue.get(i).cloned()
         {
-            if p.exists() {
+            if crate::library::cue::source(&p).exists() {
                 app.engine.send(Command::Load {
                     path: p,
                     start_secs: session.position_secs,
                     paused: true,
                 });
+                app.plan_next();
             } else {
                 app.notify(format!("{}: {}", app.t("file_missing"), p.display()));
             }
@@ -363,12 +409,16 @@ impl App {
         tr(self.settings.language, key)
     }
 
-    pub fn notify(&mut self, msg: impl Into<String>) {
-        let m = msg.into();
-        self.log.push_back(m.clone());
+    fn log_message(&mut self, message: String) {
+        self.log.push_back(message);
         while self.log.len() > 200 {
             self.log.pop_front();
         }
+    }
+
+    pub fn notify(&mut self, msg: impl Into<String>) {
+        let m = msg.into();
+        self.log_message(m.clone());
         self.messages.push_back((Instant::now(), m));
         while self.messages.len() > 5 {
             self.messages.pop_front();
@@ -391,18 +441,31 @@ impl App {
 
     // ------------------------------------------------------------------ библиотека
 
-    pub fn reload_library(&mut self) -> Result<()> {
-        self.tracks = self.lib.tracks()?;
-        self.by_path = self
-            .tracks
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.path.clone(), i))
-            .collect();
-        self.playlists = self.lib.playlists()?;
-        self.roots = self.lib.roots()?;
+    fn apply_index(&mut self, index: TrackIndex) {
+        // Пока сканер собирал индекс, пользователь мог удалить папку.
+        if index.roots.iter().any(|r| !self.roots.contains(r)) {
+            return;
+        }
+        self.tracks = index.tracks;
+        self.mouse.cancel();
+        self.by_path = index.by_path;
+        self.counts = index.counts;
         self.bump();
-        Ok(())
+        self.update_search();
+        self.lyrics_for = None;
+        let path = self.current.and_then(|i| self.queue.get(i)).cloned();
+        self.update_gain_for(path.as_deref());
+        self.request_cover(true);
+    }
+
+    fn refresh_playlists(&mut self) {
+        match self.lib.playlists() {
+            Ok(playlists) => {
+                self.playlists = playlists;
+                self.bump();
+            }
+            Err(e) => self.notify(e.to_string()),
+        }
     }
 
     pub fn bump(&mut self) {
@@ -438,7 +501,11 @@ impl App {
                 }
                 self.send_scan(vec![root.clone()]);
                 self.notify(format!("{}: {}", self.t("root_added"), root.path.display()));
-                let _ = self.reload_library();
+                if !self.roots.contains(&root) {
+                    self.roots.push(root);
+                    self.roots.sort_by(|a, b| a.path.cmp(&b.path));
+                    self.bump();
+                }
                 self.screen = Screen::Main;
                 self.levels = vec![Level { nav: Nav::Home, sel: 0 }];
             }
@@ -456,16 +523,23 @@ impl App {
         match self.lib.remove_root(root.id) {
             Ok(()) => {
                 self.notify(format!("{}: {}", self.t("root_removed"), root.path.display()));
-                let _ = self.reload_library();
+                self.roots.remove(idx);
+                match TrackIndex::read(&self.lib) {
+                    Ok(index) => self.apply_index(index),
+                    Err(e) => self.notify(e.to_string()),
+                }
                 self.roots_sel = self.roots_sel.min(self.roots.len().saturating_sub(1));
             }
             Err(e) => self.notify(format!("{e:#}")),
         }
     }
 
-    pub fn send_scan(&mut self, roots: Vec<Root>) {
+    pub fn send_scan(&mut self, roots: Vec<Root>) -> bool {
         if self.scanner.tx.send(ScanJob::Roots(roots)).is_ok() {
             self.scan_jobs += 1;
+            true
+        } else {
+            false
         }
     }
 
@@ -558,7 +632,7 @@ impl App {
         }
     }
 
-    pub fn items(&mut self) -> Vec<Item> {
+    pub fn items(&mut self) -> Arc<[Item]> {
         let nav = self.level().nav.clone();
         if let Some((g, n, items)) = &self.items_cache
             && *g == self.generation
@@ -566,7 +640,7 @@ impl App {
         {
             return items.clone();
         }
-        let items = self.build_items(&nav);
+        let items: Arc<[Item]> = self.build_items(&nav).into();
         self.items_cache = Some((self.generation, nav, items.clone()));
         items
     }
@@ -582,19 +656,20 @@ impl App {
     fn build_items(&self, nav: &Nav) -> Vec<Item> {
         match nav {
             Nav::Home => {
-                let n = self.filtered().count();
-                let artists: HashSet<String> = self.filtered().map(|t| self.artist_of(t)).collect();
-                let albums: HashSet<(String, String)> =
-                    self.filtered().map(|t| (self.artist_of(t), self.album_of(t))).collect();
+                let (n, artists, albums) = if self.settings.filter == LibraryFilter::All {
+                    self.counts
+                } else {
+                    TrackIndex::counts(self.filtered())
+                };
                 vec![
                     Item {
                         label: self.t("artists").into(),
-                        detail: artists.len().to_string(),
+                        detail: artists.to_string(),
                         kind: ItemKind::Open(Nav::Artists),
                     },
                     Item {
                         label: self.t("albums").into(),
-                        detail: albums.len().to_string(),
+                        detail: albums.to_string(),
                         kind: ItemKind::Open(Nav::Albums { artist: None }),
                     },
                     Item {
@@ -616,6 +691,26 @@ impl App {
                         label: self.t("music_folders").into(),
                         detail: self.roots.len().to_string(),
                         kind: ItemKind::Roots,
+                    },
+                    Item {
+                        label: format!("★ {}", self.t("favorites")),
+                        detail: self
+                            .favorites
+                            .iter()
+                            .filter(|p| self.track(p).is_some())
+                            .count()
+                            .to_string(),
+                        kind: ItemKind::Open(Nav::Favorites),
+                    },
+                    Item {
+                        label: self.t("recent").into(),
+                        detail: self
+                            .recent
+                            .iter()
+                            .filter(|p| self.track(p).is_some())
+                            .count()
+                            .to_string(),
+                        kind: ItemKind::Open(Nav::Recent),
                     },
                 ]
             }
@@ -685,6 +780,18 @@ impl App {
                     })
                     .collect()
             }
+            Nav::Favorites => self
+                .tracks
+                .iter()
+                .filter(|t| self.favorites.contains(&t.path))
+                .map(|t| self.track_item(t, format!("{} — {}", t.title, self.artist_of(t))))
+                .collect(),
+            Nav::Recent => self
+                .recent
+                .iter()
+                .filter_map(|p| self.track(p))
+                .map(|t| self.track_item(t, format!("{} — {}", t.title, self.artist_of(t))))
+                .collect(),
             Nav::AllTracks => self
                 .filtered()
                 .map(|t| self.track_item(t, format!("{} — {}", t.title, self.artist_of(t))))
@@ -775,6 +882,8 @@ impl App {
     pub fn nav_title(&self, nav: &Nav) -> String {
         match nav {
             Nav::Home => self.t("library").into(),
+            Nav::Favorites => self.t("favorites").into(),
+            Nav::Recent => self.t("recent").into(),
             Nav::Artists => self.t("artists").into(),
             Nav::Albums { artist: None } => self.t("albums").into(),
             Nav::Albums { artist: Some(a) } => a.clone(),
@@ -879,24 +988,32 @@ impl App {
         if !q.is_empty() {
             let mut artists: Vec<String> = Vec::new();
             let mut albums: Vec<(String, String)> = Vec::new();
+            const ARTIST_LIMIT: usize = 20;
+            const ALBUM_LIMIT: usize = 30;
             for t in self.filtered() {
+                if artists.len() == ARTIST_LIMIT && albums.len() == ALBUM_LIMIT {
+                    break;
+                }
                 let a = self.artist_of(t);
-                if a.to_lowercase().contains(&q) && !artists.contains(&a) {
+                if artists.len() < ARTIST_LIMIT && a.to_lowercase().contains(&q) && !artists.contains(&a) {
                     artists.push(a.clone());
+                }
+                if albums.len() == ALBUM_LIMIT {
+                    continue;
                 }
                 let al = self.album_of(t);
                 if al.to_lowercase().contains(&q) && !albums.iter().any(|(x, y)| *x == a && *y == al) {
-                    albums.push((a.clone(), al));
+                    albums.push((a, al));
                 }
             }
-            for a in artists.into_iter().take(20) {
+            for a in artists {
                 hits.push(SearchHit {
                     label: a.clone(),
                     kind_label: "artist",
                     kind: ItemKind::Open(Nav::Albums { artist: Some(a) }),
                 });
             }
-            for (a, al) in albums.into_iter().take(30) {
+            for (a, al) in albums {
                 hits.push(SearchHit {
                     label: format!("{al} — {a}"),
                     kind_label: "album",
@@ -970,6 +1087,8 @@ impl App {
         }
         let n = paths.len();
         self.queue.extend(paths);
+        self.plan_next();
+        self.session_dirty = true;
         self.bump();
         self.notify(format!("{}: {n}", self.t("added_to_queue")));
     }
@@ -988,6 +1107,7 @@ impl App {
             start_secs: 0.0,
             paused: false,
         });
+        self.plan_next();
         self.bump();
         self.save_session();
     }
@@ -1023,8 +1143,21 @@ impl App {
         }
     }
 
+    /// В режиме shuffle следующий индекс разыгрывается один раз, до начала декодирования.
+    pub fn plan_next(&mut self) {
+        self.planned_next = self.current.and_then(|_| self.next_index(true));
+        self.send_plan();
+    }
+
+    fn send_plan(&self) {
+        self.update_next_gain();
+        let next = self.planned_next.and_then(|i| self.queue.get(i)).cloned();
+        self.engine.send(Command::Prepare(next));
+    }
+
     pub fn next(&mut self) {
-        match self.next_index(false) {
+        let planned = self.planned_next.filter(|_| self.repeat != Repeat::One);
+        match planned.or_else(|| self.next_index(false)) {
             Some(i) => self.play_index(i),
             None => self.notify(self.t("queue_end")),
         }
@@ -1055,24 +1188,34 @@ impl App {
         }
     }
 
+    fn on_advanced(&mut self, from: PathBuf, path: PathBuf) {
+        let Some(current) = self.current else { return };
+        if self.queue.get(current) != Some(&from) {
+            return;
+        }
+        let Some(index) = self.planned_next.filter(|&i| self.queue.get(i) == Some(&path)) else {
+            // Очередь изменили одновременно с переключением аудиоустройства.
+            self.on_track_ended(from);
+            return;
+        };
+        if current != index {
+            self.history.push(current);
+        }
+        self.current = Some(index);
+        self.status = self.engine.status();
+        self.update_gain_for(Some(&path));
+        self.plan_next();
+        self.bump();
+        self.save_session();
+    }
+
     fn on_track_ended(&mut self, path: PathBuf) {
         let cur_path = self.current.and_then(|c| self.queue.get(c)).cloned();
         if cur_path.as_ref() != Some(&path) {
             return;
         }
-        match self.next_index(true) {
-            Some(i) => {
-                if Some(i) == self.current {
-                    self.update_gain_for(Some(&path));
-                    self.engine.send(Command::Load {
-                        path,
-                        start_secs: 0.0,
-                        paused: false,
-                    });
-                } else {
-                    self.play_index(i);
-                }
-            }
+        match self.planned_next.or_else(|| self.next_index(true)) {
+            Some(i) => self.play_index(i),
             None => {
                 self.engine.send(Command::Stop);
                 self.notify(self.t("queue_end"));
@@ -1085,6 +1228,7 @@ impl App {
             return;
         }
         self.queue.remove(i);
+        self.session_dirty = true;
         self.history.retain(|h| *h != i);
         for h in &mut self.history {
             if *h > i {
@@ -1099,7 +1243,59 @@ impl App {
             Some(c) if c > i => self.current = Some(c - 1),
             _ => {}
         }
+        self.plan_next();
         self.bump();
+    }
+
+    pub fn toggle_favorite(&mut self) {
+        let selected = if self.screen == Screen::Main && self.narrow_tab != NarrowTab::Info {
+            match self.selected_item().map(|it| it.kind) {
+                Some(ItemKind::Track(p) | ItemKind::PlaylistEntry { path: p, .. }) => Some(p),
+                Some(ItemKind::QueueEntry(i)) => self.queue.get(i).cloned(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(path) = selected.or_else(|| self.status.path.clone()) else {
+            self.notify(self.t("nothing_playing"));
+            return;
+        };
+        let add = !self.favorites.contains(&path);
+        if let Err(e) = self.lib.set_favorite(&path, add) {
+            self.notify(e.to_string());
+            return;
+        }
+        if add {
+            self.favorites.insert(path);
+        } else {
+            self.favorites.remove(&path);
+        }
+        self.bump();
+        if self.level().nav == Nav::Favorites {
+            self.move_sel(0);
+        }
+        self.notify(self.t(if add { "favorite_added" } else { "favorite_removed" }));
+    }
+
+    pub fn open_lyrics(&mut self) {
+        self.lyrics_for = None;
+        self.lyrics = Default::default();
+        self.open_screen(Screen::Lyrics);
+        self.refresh_lyrics();
+    }
+
+    fn refresh_lyrics(&mut self) {
+        if self.screen != Screen::Lyrics || self.lyrics_for == self.status.path {
+            return;
+        }
+        self.lyrics_for.clone_from(&self.status.path);
+        self.lyrics = self
+            .status
+            .path
+            .as_deref()
+            .map(|path| crate::library::lyrics::Lyrics::load(path, self.track(path).map_or(0, |t| t.track_no)))
+            .unwrap_or_default();
     }
 
     pub fn toggle_pause(&mut self) {
@@ -1113,6 +1309,10 @@ impl App {
     }
 
     pub fn change_volume(&mut self, d: f32) {
+        if self.settings.bit_perfect {
+            self.notify(self.t("bit_perfect_volume"));
+            return;
+        }
         self.settings.volume = ((self.settings.volume + d) * 100.0).round().clamp(0.0, 100.0) / 100.0;
         self.shared.volume.store(self.settings.volume);
         if self.settings.output_mode == OutputMode::Direct {
@@ -1141,9 +1341,8 @@ impl App {
         }
     }
 
-    /// ReplayGain + ручное предусиление + автопредусиление → `pre_gain_db`.
-    pub fn update_gain_for(&mut self, path: Option<&Path>) {
-        let rg = match (self.settings.replaygain, path.and_then(|p| self.track(p))) {
+    fn replay_gain(&self, path: Option<&Path>) -> f32 {
+        match (self.settings.replaygain, path.and_then(|p| self.track(p))) {
             (ReplayGainMode::Off, _) | (_, None) => 0.0,
             (mode, Some(t)) => {
                 let (g, peak) = match mode {
@@ -1157,7 +1356,19 @@ impl App {
                     _ => g,
                 }
             }
-        };
+        }
+    }
+
+    fn update_next_gain(&self) {
+        let next = self.planned_next.and_then(|i| self.queue.get(i)).map(PathBuf::as_path);
+        self.shared
+            .next_gain_db
+            .store(self.total_gain_db - self.rg_applied_db + self.replay_gain(next));
+    }
+
+    /// ReplayGain + ручное предусиление + автопредусиление → `pre_gain_db`.
+    pub fn update_gain_for(&mut self, path: Option<&Path>) {
+        let rg = self.replay_gain(path);
         let eqs = &self.settings.eq;
         let auto = if eqs.enabled && eqs.auto_preamp {
             eq::auto_preamp_db(&eqs.gains_db, self.dsp_rate())
@@ -1169,6 +1380,7 @@ impl App {
         self.auto_preamp_db = auto;
         self.total_gain_db = rg + manual + auto;
         self.shared.pre_gain_db.store(self.total_gain_db);
+        self.update_next_gain();
     }
 
     pub fn eq_changed(&mut self) {
@@ -1309,11 +1521,15 @@ impl App {
         if s == Screen::Settings {
             self.refresh_devices();
         }
+        if s == Screen::Diagnostics {
+            self.diagnostics.open();
+        }
         self.screen = s;
     }
 
     pub fn open_prompt(&mut self, kind: PromptKind, initial: &str) {
         let title = match &kind {
+            PromptKind::Sleep => self.t("sleep_prompt"),
             PromptKind::AddRootPath => self.t("prompt_root_path"),
             PromptKind::CreateFolder => self.t("prompt_create_folder"),
             PromptKind::NewPlaylist { .. } => self.t("prompt_playlist_name"),
@@ -1338,6 +1554,19 @@ impl App {
         let Some(p) = self.prompt.take() else { return };
         let text = p.input.text.clone();
         match p.kind {
+            PromptKind::Sleep => match text.trim().parse::<u64>() {
+                Ok(0) => {
+                    self.sleep_until = None;
+                    self.sleep_remaining = None;
+                    self.notify(self.t("sleep_cancelled"));
+                }
+                Ok(minutes @ 1..=1440) => {
+                    self.sleep_until = Some(Instant::now() + Duration::from_secs(minutes * 60));
+                    self.sleep_remaining = Some(minutes * 60);
+                    self.notify(format!("{} · {}", self.t("sleep"), fmt_time((minutes * 60) as f64)));
+                }
+                _ => self.notify(self.t("sleep_prompt")),
+            },
             PromptKind::AddRootPath => {
                 let path = PathBuf::from(expand_tilde(&text));
                 if path.is_dir() {
@@ -1352,7 +1581,7 @@ impl App {
                     if !add.is_empty() {
                         let _ = self.lib.append_to_playlist(id, &add);
                     }
-                    let _ = self.reload_library();
+                    self.refresh_playlists();
                     self.notify(format!("{}: {}", self.t("playlist_saved"), text.trim()));
                 }
                 Err(e) => self.notify(format!("{e:#}")),
@@ -1390,12 +1619,14 @@ impl App {
                 }
             }
             PromptKind::ImportFile => {
-                let path = PathBuf::from(expand_tilde(text.trim()));
-                if path.is_dir() {
-                    self.import_from_dir(&path);
-                } else {
-                    self.import_file(&path);
-                }
+                let Some(target) = self.import_dir() else {
+                    self.notify(self.t("import_no_dir"));
+                    return;
+                };
+                self.start_import(import::Job::Audio {
+                    source: PathBuf::from(expand_tilde(text.trim())),
+                    target,
+                });
             }
             PromptKind::Contact => {
                 // Контакт идёт только в User-Agent; управляющие символы отбрасываются.
@@ -1421,38 +1652,10 @@ impl App {
                     self.notify(self.t("key_invalid"));
                 }
             }
-            PromptKind::ImportM3u => {
-                let path = PathBuf::from(expand_tilde(&text));
-                match m3u::import(&path) {
-                    Ok((ok, missing)) => {
-                        let name = path
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "M3U".into());
-                        match self
-                            .lib
-                            .create_playlist(&name)
-                            .and_then(|id| self.lib.set_playlist_items(id, &ok))
-                        {
-                            Ok(()) => {
-                                let _ = self.reload_library();
-                                self.notify(format!(
-                                    "{}: {name} ({}, {} {})",
-                                    self.t("imported"),
-                                    ok.len(),
-                                    self.t("missing"),
-                                    missing.len()
-                                ));
-                                for m in missing {
-                                    self.log.push_back(format!("M3U: {} {m}", self.t("missing")));
-                                }
-                            }
-                            Err(e) => self.notify(format!("{e:#}")),
-                        }
-                    }
-                    Err(e) => self.notify(format!("{e:#}")),
-                }
-            }
+            PromptKind::ImportM3u => self.start_import(import::Job::Playlist {
+                path: PathBuf::from(expand_tilde(&text)),
+                db: self.paths.library_db(),
+            }),
             PromptKind::SavePreset => self.save_user_preset(&text),
         }
     }
@@ -1485,7 +1688,7 @@ impl App {
 
     pub fn delete_playlist(&mut self, id: i64) {
         if self.lib.delete_playlist(id).is_ok() {
-            let _ = self.reload_library();
+            self.refresh_playlists();
         }
     }
 
@@ -1513,26 +1716,50 @@ impl App {
 
     pub fn save_session(&mut self) {
         self.last_session_save = Instant::now();
-        let _ = self.session().save(&self.paths.session_file());
+        self.session_dirty = self.session().save(&self.paths.session_file()).is_err();
     }
 
     pub fn shutdown(&mut self) {
+        self.engine.send(Command::Pause);
+        self.finish_import();
         self.save_session();
         self.save_settings();
-        self.engine.send(Command::Pause);
     }
 
     // ------------------------------------------------------------------ периодические задачи
 
-    pub fn tick(&mut self) {
-        self.status = self.engine.status();
+    /// Обработать фоновые события. Возвращает true, когда экран требует обновления.
+    pub fn tick(&mut self) -> bool {
+        let status = self.engine.status();
+        let mut changed = self.status != status;
+        changed |= self.diagnostics.tick(self.screen == Screen::Diagnostics);
+        self.status = status;
+        let position = self.engine.position();
+        if self.last_position != position {
+            if self.screen == Screen::Lyrics {
+                changed |= self.last_position.floor() != position.floor()
+                    || self.lyrics.active(self.last_position) != self.lyrics.active(position);
+            }
+            self.last_position = position;
+            self.session_dirty = true;
+            changed |= self.status.state != PlayState::Playing;
+        }
+        if !self.messages.is_empty() && self.current_message().is_none() {
+            self.messages.clear();
+            changed = true;
+        }
 
         while let Ok(ev) = self.engine.events.try_recv() {
+            changed = true;
             match ev {
                 EngineEvent::Started(p) => {
                     self.analyzer.clear();
-                    self.update_gain_for(Some(&p));
+                    if self.current.and_then(|i| self.queue.get(i)) == Some(&p) {
+                        self.update_gain_for(Some(&p));
+                        self.send_plan();
+                    }
                 }
+                EngineEvent::Advanced { from, path } => self.on_advanced(from, path),
                 EngineEvent::Ended(p) => self.on_track_ended(p),
                 EngineEvent::Error { path, message } => {
                     let name = path
@@ -1548,12 +1775,41 @@ impl App {
                     let p = self.current.and_then(|c| self.queue.get(c)).cloned();
                     self.update_gain_for(p.as_deref());
                 }
+                EngineEvent::PlaybackBuffer(buffer) => self.diagnostics.buffer = buffer,
                 EngineEvent::Notice(m) => self.notify(m),
             }
         }
 
+        self.refresh_lyrics();
+        if self.status.state == PlayState::Playing
+            && self.recent.first() != self.status.path.as_ref()
+            && let Some(path) = self.status.path.clone()
+            && self.engine.position() > 0.0
+        {
+            self.recent.retain(|p| p != &path);
+            self.recent.insert(0, path.clone());
+            self.recent.truncate(200);
+            if let Err(e) = self.lib.record_play(&path) {
+                self.notify(e.to_string());
+            }
+            self.bump();
+            changed = true;
+        }
+        if let Some(until) = self.sleep_until {
+            let secs = until.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64;
+            changed |= self.sleep_remaining != Some(secs);
+            self.sleep_remaining = (secs > 0).then_some(secs);
+            if secs == 0 {
+                self.sleep_until = None;
+                self.engine.send(Command::Pause);
+                self.notify(self.t("sleep_done"));
+            }
+        }
+
         while let Ok(ev) = self.scanner.events.try_recv() {
+            changed = true;
             match ev {
+                ScanEvent::Index(index) => self.apply_index(index),
                 ScanEvent::Progress { root, done, total } => {
                     self.scan_progress = Some(format!(
                         "{} {}: {done}/{total}",
@@ -1564,7 +1820,6 @@ impl App {
                     ));
                 }
                 ScanEvent::Finished(r) => {
-                    let _ = self.reload_library();
                     if r.added + r.updated + r.removed > 0 || !r.skipped.is_empty() {
                         self.notify(format!(
                             "{} {}: +{} ~{} −{}, {} {}",
@@ -1581,10 +1836,22 @@ impl App {
                         self.log.push_back(s);
                     }
                 }
-                ScanEvent::Error(e) => self.notify(e),
-                ScanEvent::Idle => {
+                ScanEvent::Error(e) => {
+                    if self.import_task.is_none() {
+                        self.import_progress = None;
+                    }
+                    self.notify(e);
+                }
+                ScanEvent::BatchFinished(count) => {
                     self.scan_progress = None;
-                    self.scan_jobs = self.scan_jobs.saturating_sub(1);
+                    self.scan_jobs = self.scan_jobs.saturating_sub(count);
+                    // Сводка импорта остаётся видимой и после сообщения об индексации.
+                    if self.scan_jobs == 0
+                        && self.import_task.is_none()
+                        && let Some(message) = self.import_progress.take()
+                    {
+                        self.notify(message);
+                    }
                 }
             }
         }
@@ -1600,7 +1867,8 @@ impl App {
                 self.rescan_due = Some(Instant::now() + Duration::from_secs(2));
             }
         }
-        if self.rescan_due.is_some_and(|t| Instant::now() >= t) {
+        changed |= self.tick_import();
+        if self.import_task.is_none() && self.rescan_due.is_some_and(|t| Instant::now() >= t) {
             self.rescan_due = None;
             let roots: Vec<Root> = self
                 .roots
@@ -1611,6 +1879,7 @@ impl App {
             self.dirty_roots.clear();
             if !roots.is_empty() {
                 self.send_scan(roots);
+                changed = true;
             }
         }
 
@@ -1627,6 +1896,10 @@ impl App {
             }
         }
         self.analysis_active = got > 0 && self.status.state == PlayState::Playing;
+        // Спектр должен затухнуть и при скрытом визуализаторе.
+        if self.status.state != PlayState::Playing && self.analyzer.peaks().iter().any(|&p| p > 0.0) {
+            self.update_visual();
+        }
 
         // Метры и индикатор клиппинга.
         let pre = self.shared.peak_pre.take();
@@ -1640,19 +1913,47 @@ impl App {
         if clips != self.last_clip_count {
             self.last_clip_count = clips;
             self.clip_until = Some(Instant::now() + Duration::from_millis(1500));
+            changed = true;
+        } else if self.clip_until.is_some_and(|t| Instant::now() >= t) {
+            self.clip_until = None;
+            changed = true;
         }
 
-        self.tick_covers();
-        self.tick_flac();
+        changed |= self.tick_covers();
+        changed |= self.tick_flac();
+        changed |= self.art.poll_vinyl();
 
-        if self.last_session_save.elapsed() > Duration::from_secs(15) {
+        if self.session_dirty && self.last_session_save.elapsed() > Duration::from_secs(15) {
             self.save_session();
+        }
+        changed
+    }
+
+    pub fn effective_fps(&self) -> u32 {
+        let visual = &self.settings.visual;
+        if visual.fps != 0 {
+            return visual.fps.clamp(5, 60);
+        }
+        if !visual.reduce_motion
+            && (self.screen == Screen::Demo
+                || (self.status.state == PlayState::Playing
+                    && matches!(self.screen, Screen::Main | Screen::Mini | Screen::Eq)
+                    && self.search.is_none()
+                    && self.prompt.is_none()
+                    && self.flac.is_none()
+                    && self.more_menu.is_none()
+                    && self.picker.is_none()
+                    && self.cover_picker.is_none()))
+        {
+            60
+        } else {
+            30
         }
     }
 
     /// Обновить столбцы визуализатора не чаще заданной частоты кадров.
     pub fn visual_due(&mut self) -> Option<f32> {
-        let fps = self.settings.visual.fps.max(1);
+        let fps = self.effective_fps();
         let dt = self.last_visual.elapsed();
         if dt >= Duration::from_secs_f32(1.0 / fps as f32) {
             self.last_visual = Instant::now();
@@ -1687,21 +1988,12 @@ impl App {
 
     pub fn set_language(&mut self, l: Lang) {
         self.settings.language = l;
+        self.needs_clear = true;
         self.bump();
+        self.update_search();
     }
 
     // ------------------------------------------------------------------ оформление, клавиши, сброс
-
-    pub fn cycle_color(&mut self) {
-        use crate::config::ColorScheme::*;
-        self.settings.appearance.color = match self.settings.appearance.color {
-            Cyan => Green,
-            Green => Black,
-            Black => Cyan,
-        };
-        self.needs_clear = true;
-        self.save_settings();
-    }
 
     pub fn cycle_layout(&mut self) {
         use crate::config::LayoutStyle::*;
@@ -1721,6 +2013,14 @@ impl App {
 
     /// Сброс всех настроек (медиатека, плейлисты и папки не затрагиваются).
     pub fn reset_settings(&mut self) {
+        #[cfg(windows)]
+        if self.settings.wasapi_exclusive {
+            self.engine.send(Command::SetExclusive(false));
+        }
+        #[cfg(windows)]
+        if self.settings.bit_perfect {
+            self.engine.send(Command::SetBitPerfect(false));
+        }
         let lang = self.settings.language;
         self.settings = crate::config::Settings {
             language: lang,
@@ -1759,93 +2059,125 @@ impl App {
             .or_else(|| self.roots.first().map(|r| r.path.join("Imported")))
     }
 
-    /// Скопировать скачанный файл в папку импорта (исходник не меняется), проверить декодером
-    /// и пересканировать. Hi-Res отмечается только по результату проверки.
-    pub fn import_file(&mut self, src: &Path) {
-        let Some(dir) = self.import_dir() else {
-            self.notify(self.t("import_no_dir"));
-            return;
-        };
-        let report = match crate::library::verify::verify(src) {
-            Ok(r) => r,
-            Err(e) => {
-                self.notify(format!("{}: {e:#}", self.t("import_failed")));
-                return;
-            }
-        };
-        let Some(name) = src.file_name() else { return };
-        let dst = dir.join(name);
-        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| {
-            if dst.exists() {
-                Ok(())
-            } else {
-                std::fs::copy(src, &dst).map(|_| ())
-            }
-        }) {
-            self.notify(format!("{}: {e}", self.t("import_failed")));
+    fn start_import(&mut self, job: import::Job) {
+        if self.import_progress.is_some() {
+            self.notify(self.t("import_busy"));
             return;
         }
-        self.notify(format!(
-            "{}: {} — {}",
-            self.t("imported"),
-            name.to_string_lossy(),
-            report.summary()
-        ));
-        self.verified.insert(dst.clone(), report);
-        self.rescan_import_dir();
-    }
-
-    /// Импорт всех аудиофайлов из папки загрузок, которых ещё нет в папке импорта.
-    pub fn import_from_dir(&mut self, dir: &Path) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let target = self.import_dir();
-        let mut n = 0;
-        for e in rd.flatten() {
-            let p = e.path();
-            let ext = p
-                .extension()
-                .map(|x| x.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if !matches!(ext.as_str(), "flac" | "wav" | "aiff" | "aif" | "m4a" | "alac") {
-                continue;
+        match import::Task::start(job) {
+            Ok(task) => {
+                self.messages.clear();
+                self.import_task = Some(task);
+                self.import_progress = Some(self.t("importing").into());
             }
-            if let (Some(t), Some(name)) = (&target, p.file_name())
-                && t.join(name).exists()
-            {
-                continue;
-            }
-            self.import_file(&p);
-            n += 1;
-        }
-        if n == 0 {
-            self.notify(self.t("import_nothing_new"));
+            Err(e) => self.notify(format!("{}: {e}", self.t("import_failed"))),
         }
     }
 
-    /// Повторно просканировать папку импорта (добавив её в медиатеку при необходимости).
+    fn tick_import(&mut self) -> bool {
+        let Some(task) = &self.import_task else { return false };
+        if task.is_finished() {
+            self.finish_import();
+            return true;
+        }
+        if let Some((index, total)) = task.progress.try_iter().last() {
+            self.import_progress = Some(format!("{} {index}/{total}", self.t("importing")));
+            return true;
+        }
+        false
+    }
+
+    fn finish_import(&mut self) {
+        let Some(task) = self.import_task.take() else { return };
+        self.import_progress = None;
+        if let Err(e) = task.finish().and_then(|result| self.apply_import(result)) {
+            self.notify(format!("{}: {e:#}", self.t("import_failed")));
+        }
+    }
+
+    fn apply_import(&mut self, result: import::Outcome) -> Result<()> {
+        match result {
+            import::Outcome::Audio { dir, imported, errors } => {
+                let count = imported.len();
+                let message = match (imported.as_slice(), errors.as_slice()) {
+                    ([], []) => self.t("import_nothing_new").into(),
+                    ([], [error]) => format!("{}: {error}", self.t("import_failed")),
+                    ([(path, report)], []) => {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        format!(
+                            "{}: {name} — {}",
+                            self.t("imported"),
+                            report.summary(self.settings.language)
+                        )
+                    }
+                    (_, []) => format!("{}: {count}", self.t("imported")),
+                    (_, errors) => {
+                        for error in errors {
+                            self.log_message(format!("{}: {error}", self.t("import_failed")));
+                        }
+                        format!(
+                            "{}: {count} · {}: {}",
+                            self.t("imported"),
+                            self.t("import_errors"),
+                            errors.len()
+                        )
+                    }
+                };
+                if count > 0 {
+                    self.verified.extend(imported);
+                    self.scan_import_dir(&dir)?;
+                    self.import_progress = Some(message);
+                } else {
+                    self.notify(message);
+                }
+            }
+            import::Outcome::Playlist { name, count, missing } => {
+                self.playlists = self.lib.playlists()?;
+                self.bump();
+                let message = format!(
+                    "{}: {name} ({count}, {} {})",
+                    self.t("imported"),
+                    self.t("missing"),
+                    missing.len()
+                );
+                for path in missing {
+                    self.log_message(format!("M3U: {} {path}", self.t("missing")));
+                }
+                self.notify(message);
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_import_dir(&mut self, dir: &Path) -> Result<()> {
+        let root = match self.roots.iter().find(|r| dir.starts_with(&r.path)) {
+            Some(root) => root.clone(),
+            None => {
+                let root = self.lib.add_root(dir)?;
+                self.roots = self.lib.roots()?;
+                self.watch_roots();
+                root
+            }
+        };
+        // События наблюдателя от копирования покрывает одно сканирование всей партии.
+        self.dirty_roots.remove(&root.id);
+        anyhow::ensure!(self.send_scan(vec![root]), "сканер медиатеки недоступен");
+        Ok(())
+    }
+
     pub fn rescan_import_dir(&mut self) {
         let Some(dir) = self.import_dir() else {
             self.notify(self.t("import_no_dir"));
             return;
         };
-        let _ = std::fs::create_dir_all(&dir);
-        let root = self.roots.iter().find(|r| dir.starts_with(&r.path)).cloned();
-        let root = match root {
-            Some(r) => r,
-            None => match self.lib.add_root(&dir) {
-                Ok(r) => {
-                    let _ = self.reload_library();
-                    self.watch_roots();
-                    r
-                }
-                Err(e) => {
-                    self.notify(format!("{e:#}"));
-                    return;
-                }
-            },
-        };
-        self.send_scan(vec![root]);
-        self.notify(format!("{}: {}", self.t("rescan_started"), dir.display()));
+        let result = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::canonicalize(&dir))
+            .map_err(anyhow::Error::from)
+            .and_then(|path| self.scan_import_dir(&path));
+        match result {
+            Ok(()) => self.notify(format!("{}: {}", self.t("rescan_started"), dir.display())),
+            Err(e) => self.notify(format!("{e:#}")),
+        }
     }
 
     // ------------------------------------------------------------------ обложки
@@ -1864,6 +2196,7 @@ impl App {
     pub fn request_cover(&mut self, force: bool) {
         let Some(path) = self.cover_track() else {
             if self.cover_for.take().is_some() {
+                self.cover_gen += 1;
                 self.cover = None;
                 self.art.set_cover(None, 0);
             }
@@ -1879,7 +2212,7 @@ impl App {
         self.cover_gen += 1;
         self.cover_for = Some(path.clone());
         self.covers.request(CoverJob {
-            track: path,
+            track: crate::library::cue::source(&path).to_path_buf(),
             artist,
             album,
             generation: self.cover_gen,
@@ -1888,7 +2221,8 @@ impl App {
         });
     }
 
-    fn tick_covers(&mut self) {
+    fn tick_covers(&mut self) -> bool {
+        let mut changed = false;
         self.request_cover(false);
         while let Ok(r) = self.covers.results.try_recv() {
             // Ответ для другого трека (пользователь переключился) — игнорировать.
@@ -1898,9 +2232,14 @@ impl App {
             if let Some(m) = &r.message {
                 self.log.push_back(format!("{}: {m}", self.t("cover")));
             }
+            if self.cover_picker.is_some() {
+                self.mouse.cancel();
+            }
             self.art.set_cover(r.image.clone(), r.generation);
             self.cover = Some(r);
+            changed = true;
         }
+        changed
     }
 
     pub fn cover_album_key(&self) -> Option<String> {

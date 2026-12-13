@@ -7,7 +7,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::app::{App, Nav, Screen};
+use crate::app::{App, Nav, PromptKind, Screen};
 use crate::config::Paths;
 use crate::session::{Repeat, Session};
 use crate::testgen;
@@ -39,6 +39,178 @@ pub(super) fn key(app: &mut App, code: KeyCode) {
     keys::handle_key(app, KeyEvent::new(code, KeyModifiers::NONE));
 }
 
+fn click(app: &mut App, x: u16, y: u16) -> bool {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    super::mouse::handle(
+        app,
+        MouseEvent {
+            column: x,
+            row: y,
+            kind: MouseEventKind::Down(MouseButton::Left),
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+}
+
+fn position(frame: &str, text: &str) -> (u16, u16) {
+    for (y, line) in frame.lines().enumerate() {
+        if let Some((before, _)) = line.split_once(text) {
+            return (before.chars().count() as u16, y as u16);
+        }
+    }
+    panic!("{text} не найдено\n{frame}");
+}
+
+#[test]
+fn mouse_selects_then_activates_and_keeps_scrolled_rows_still() {
+    use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library_app(dir.path());
+    app.set_language(crate::i18n::Lang::Ru);
+    let frame = render(&mut app, 100, 30);
+    let (x, y) = position(&frame, "Все треки");
+    assert!(click(&mut app, x, y));
+    assert_eq!(app.level().nav, Nav::Home);
+    assert_eq!(app.level().sel, 2);
+    render(&mut app, 100, 30);
+    assert!(click(&mut app, x, y));
+    assert_eq!(app.level().nav, Nav::AllTracks);
+    key(&mut app, KeyCode::End);
+    render(&mut app, 100, 12);
+    assert!(click(&mut app, 2, 2));
+    assert_eq!(app.level().sel, 5);
+    assert!(app.queue.is_empty());
+    render(&mut app, 100, 12);
+    assert!(click(&mut app, 2, 2));
+    assert_eq!(app.current, Some(5));
+    render(&mut app, 100, 12);
+    let mut wheel = MouseEvent {
+        column: 2,
+        row: 2,
+        kind: MouseEventKind::Moved,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(!super::mouse::handle(&mut app, wheel));
+    wheel.kind = MouseEventKind::ScrollDown;
+    assert!(super::mouse::handle(&mut app, wheel));
+    assert_eq!(app.level().sel, 6);
+    render(&mut app, 70, 30);
+    assert!(click(&mut app, 3, 2));
+    assert_eq!(app.level().sel, 0);
+    assert!(click(&mut app, 3, 1));
+    assert_eq!(app.level().nav, Nav::Home);
+}
+
+#[test]
+fn mouse_settings_arrows_and_noninteractive_headers() {
+    use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.set_language(crate::i18n::Lang::Ru);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('s'));
+    let frame = render(&mut app, 120, 35);
+    let (x, y) = position(&frame, "Оформление");
+    let layout = app.settings.appearance.layout;
+    assert!(click(&mut app, x, y));
+    assert_eq!(keys::settings_items()[app.settings_sel], keys::SettingItem::Layout);
+    assert!(!click(&mut app, 4, 1));
+    let before = app.settings_sel;
+    assert!(super::mouse::handle(
+        &mut app,
+        MouseEvent {
+            column: 4,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+            kind: MouseEventKind::ScrollDown
+        }
+    ));
+    assert_eq!(app.settings_sel, before + 1);
+    render(&mut app, 120, 35);
+    assert_eq!(app.settings.appearance.layout, layout);
+    let line = frame.lines().nth(y as usize).unwrap();
+    let left = line.chars().position(|c| c == '‹').unwrap() as u16;
+    let right = line.chars().position(|c| c == '›').unwrap() as u16;
+    assert!(click(&mut app, right, y));
+    assert_ne!(app.settings.appearance.layout, layout);
+    render(&mut app, 120, 35);
+    assert!(click(&mut app, left, y));
+    assert_eq!(app.settings.appearance.layout, layout);
+    key(&mut app, KeyCode::End);
+    let frame = render(&mut app, 90, 15);
+    let (x, y) = position(&frame, "Сбросить");
+    assert!(click(&mut app, x, y));
+    assert!(!app.confirm_reset);
+    assert!(app.settings_sel >= keys::settings_items().len() - 2);
+}
+
+#[test]
+fn mouse_respects_popups_tabs_and_text_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.set_language(crate::i18n::Lang::Ru);
+    let frame = render(&mut app, 100, 30);
+    let (x, y) = position(&frame, "Пропустить");
+    assert!(click(&mut app, x, y));
+    assert_eq!(app.add_root_sel, 3);
+    assert!(click(&mut app, x, y));
+    let frame = render(&mut app, 70, 25);
+    let (x, y) = position(&frame, "3 Очередь");
+    assert!(click(&mut app, x, y));
+    assert_eq!(app.level().nav, Nav::Queue);
+    let frame = render(&mut app, 70, 25);
+    let (x, y) = position(&frame, "1 Медиатека");
+    assert!(click(&mut app, x, y));
+    assert_eq!(app.level().nav, Nav::Home);
+    key(&mut app, KeyCode::Char('m'));
+    let frame = render(&mut app, 100, 30);
+    assert!(!click(&mut app, 3, 4));
+    assert_eq!(app.level().sel, 0);
+    let (x, y) = position(&frame, "Таймер сна");
+    assert!(click(&mut app, x, y));
+    render(&mut app, 100, 30);
+    assert!(click(&mut app, x, y));
+    assert!(app.prompt.is_some());
+    render(&mut app, 100, 30);
+    assert!(!click(&mut app, 3, 3));
+    assert_eq!(app.level().sel, 0);
+}
+
+#[test]
+#[ignore = "локальный замер запуска на 50 000 записей"]
+fn large_library_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = paths(dir.path());
+    p.ensure().unwrap();
+    let lib = crate::library::Library::open(&p.library_db()).unwrap();
+    // Отключённый диск: сканер не должен удалить сохранённые записи.
+    lib.conn
+        .execute_batch(
+            "
+        INSERT INTO roots VALUES (1, 'missing-xx-player-test-volume');
+        WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<50000)
+        INSERT INTO tracks SELECT i,1,'missing-xx-player-test-volume/'||i||'.flac',0,42,
+            'Track '||i,'Artist '||(i%431),'Album '||(i%5000),'',1,i/5000,180,
+            44100,16,2,'FLAC',NULL,NULL,NULL,NULL FROM seq;
+    ",
+        )
+        .unwrap();
+    drop(lib);
+    let start = Instant::now();
+    let mut app = App::new(p, false, false).unwrap();
+    let init = start.elapsed();
+    render(&mut app, 120, 34);
+    let first = start.elapsed();
+    wait_scan(&mut app, 50000);
+    render(&mut app, 120, 34);
+    eprintln!(
+        "init {init:?}, first frame {first:?}, indexed frame {:?}",
+        start.elapsed()
+    );
+    assert_eq!(app.by_path.len(), 50_000);
+    assert_eq!(app.track(&app.tracks[42000].path), Some(&app.tracks[42000]));
+}
+
 pub(super) fn type_text(app: &mut App, s: &str) {
     for c in s.chars() {
         key(app, KeyCode::Char(c));
@@ -59,28 +231,126 @@ pub(super) fn wait_scan(app: &mut App, expect_tracks: usize) {
 }
 
 #[test]
+fn russian_layout_controls_screens_and_keeps_text_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    key(&mut app, KeyCode::Char('в'));
+    assert_eq!(app.screen, Screen::Demo);
+    key(&mut app, KeyCode::Char('й'));
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('ы'));
+    assert_eq!(app.screen, Screen::Settings);
+    key(&mut app, KeyCode::Char('ы'));
+    assert_eq!(app.screen, Screen::Main);
+    key(&mut app, KeyCode::Char('м'));
+    assert_eq!(app.screen, Screen::Mini);
+    key(&mut app, KeyCode::Char('м'));
+    key(&mut app, KeyCode::Char('у'));
+    assert_eq!(app.screen, Screen::Eq);
+    let preamp = app.settings.eq.preamp_db;
+    key(&mut app, KeyCode::Char('х'));
+    assert_eq!(app.settings.eq.preamp_db, preamp - 0.5);
+    key(&mut app, KeyCode::Char('ъ'));
+    assert_eq!(app.settings.eq.preamp_db, preamp);
+    let enabled = app.settings.eq.enabled;
+    key(&mut app, KeyCode::Char('и'));
+    assert_ne!(app.settings.eq.enabled, enabled);
+    key(&mut app, KeyCode::Char('у'));
+    assert_eq!(app.screen, Screen::Main);
+    key(&mut app, KeyCode::Char('.'));
+    type_text(&mut app, "Кино. Чёрный альбом");
+    assert_eq!(app.search.as_ref().unwrap().input.text, "Кино. Чёрный альбом");
+    ctrl(&mut app, 'ц');
+    assert_eq!(app.search.as_ref().unwrap().input.text, "Кино. Чёрный ");
+    ctrl(&mut app, 'г');
+    assert!(app.search.as_ref().unwrap().input.text.is_empty());
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('А'));
+    let before = app.flac.as_ref().unwrap().filters.only_confirmed;
+    type_text(&mut app, "Ёлка, Мумий Тролль");
+    ctrl(&mut app, 'а');
+    let panel = app.flac.as_ref().unwrap();
+    assert_ne!(panel.filters.only_confirmed, before);
+    assert_eq!(panel.input.text, "Ёлка, Мумий Тролль");
+    key(&mut app, KeyCode::Esc);
+    app.open_prompt(PromptKind::AddRootPath, "");
+    type_text(&mut app, "Музыка/йцукен.ъ");
+    assert_eq!(app.prompt.as_ref().unwrap().input.text, "Музыка/йцукен.ъ");
+    assert!(!app.quit);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('й'));
+    assert!(app.quit);
+}
+
+#[test]
 fn first_run_shows_onboarding_and_demo_works_with_empty_library() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(paths(dir.path()), false, false).unwrap();
     assert_eq!(app.screen, Screen::AddRoot { first_run: true });
     let s = render(&mut app, 100, 30);
-    assert!(s.contains("Добро пожаловать"), "{s}");
+    assert!(s.contains("Welcome to XX Player"), "{s}");
 
     // Демо из экрана первого запуска: подпись «ДЕМО», очередь не меняется, звук не запускается.
     key(&mut app, KeyCode::Char('d'));
     assert_eq!(app.screen, Screen::Demo);
     std::thread::sleep(Duration::from_millis(50));
     let s = render(&mut app, 30, 8);
-    assert!(s.contains("ДЕМО"), "{s}");
+    assert!(s.contains("DEMO"), "{s}");
     assert!(app.queue.is_empty());
     assert_eq!(app.status.state, crate::audio::PlayState::Stopped);
     // Столбцы нарисованы.
     assert!(s.contains('█') || s.contains('▆') || s.contains('▄'), "{s}");
     // Очень маленькое окно — текстовый резерв.
     let s = render(&mut app, 16, 2);
-    assert!(s.contains("[ДЕМО]"), "{s}");
+    assert!(s.contains("[DEMO]"), "{s}");
     key(&mut app, KeyCode::Esc);
     assert_eq!(app.screen, Screen::AddRoot { first_run: true });
+}
+
+#[test]
+fn language_picker_uses_english_names_and_keeps_the_selection() {
+    use crate::i18n::Lang;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    assert_eq!(app.settings.language, Lang::En);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('s'));
+    app.settings_sel = keys::settings_items()
+        .iter()
+        .position(|item| *item == keys::SettingItem::Language)
+        .unwrap();
+    let mut col = None;
+    for (language, name, title, label) in [
+        (Lang::En, "English", "Settings", "Language"),
+        (Lang::Ru, "Russian", "Настройки", "Язык"),
+        (Lang::ZhCn, "Simplified Chinese", "设置", "语言"),
+        (Lang::Ko, "Korean", "설정", "언어"),
+        (Lang::Ja, "Japanese", "設定", "言語"),
+    ] {
+        assert_eq!(app.settings.language, language);
+        let frame = render(&mut app, 80, 32);
+        // TestBackend stores a blank in the second cell of each wide glyph.
+        assert!(frame.replace(' ', "").contains(title), "{frame}");
+        let (x, y) = position(&frame, &format!("‹ {name} ›"));
+        let row = frame.lines().nth(y as usize).unwrap();
+        assert!(row.replace(' ', "").contains(label), "{row}");
+        assert_eq!(*col.get_or_insert(x), x);
+        assert!(!frame.contains("⟨?⟩"));
+        if language == Lang::ZhCn {
+            assert!(click(&mut app, x + name.len() as u16 + 3, y));
+        } else {
+            key(&mut app, KeyCode::Right);
+        }
+        let (saved, warning) = crate::config::Settings::load(&app.paths.settings_file());
+        assert!(warning.is_none());
+        assert_eq!(saved.language, app.settings.language);
+    }
+    assert_eq!(app.settings.language, Lang::En);
+    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Esc);
+    drop(app);
+    let app = App::new(paths(dir.path()), false, false).unwrap();
+    assert_eq!(app.settings.language, Lang::Ja);
 }
 
 #[test]
@@ -90,7 +360,7 @@ fn demo_from_settings_returns_to_settings() {
     key(&mut app, KeyCode::Esc); // пропустить первый запуск
     assert_eq!(app.screen, Screen::Main);
     let s = render(&mut app, 100, 30);
-    assert!(s.contains("Медиатека пуста"), "{s}");
+    assert!(s.contains("Library is empty"), "{s}");
     key(&mut app, KeyCode::Char('s'));
     assert_eq!(app.screen, Screen::Settings);
     let demo_idx = keys::settings_items()
@@ -110,6 +380,7 @@ fn library_flow_search_queue_mini_and_session() {
     let music = dir.path().join("Музыка с пробелами");
     testgen::generate_demo_library(&music).unwrap();
     let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.set_language(crate::i18n::Lang::Ru);
     app.add_root(&music);
     wait_scan(&mut app, 8);
     assert_eq!(app.screen, Screen::Main);
@@ -223,6 +494,11 @@ fn library_flow_search_queue_mini_and_session() {
     key(&mut app, KeyCode::Enter);
     let text = std::fs::read_to_string(&m3u).unwrap();
     assert!(text.contains("../Музыка с пробелами/"), "{text}");
+    app.open_prompt(PromptKind::ImportM3u, &m3u.to_string_lossy());
+    key(&mut app, KeyCode::Enter);
+    wait_import(&mut app);
+    let imported = app.playlists.iter().find(|p| p.name == "тест").unwrap();
+    assert_eq!(app.lib.playlist_items(imported.id).unwrap(), q);
 
     // Сессия: сохранить и восстановить на паузе.
     app.current = Some(1);
@@ -289,17 +565,18 @@ pub(super) fn library_app(dir: &std::path::Path) -> App {
 }
 
 #[test]
-fn all_nine_color_layout_combinations_render() {
+fn all_color_layout_combinations_render() {
     use crate::config::{ColorScheme, LayoutStyle};
     let dir = tempfile::tempdir().unwrap();
     let mut app = library_app(dir.path());
+    app.set_language(crate::i18n::Lang::Ru);
     // Включить трек, чтобы панели показывали данные.
     let first = app.tracks[0].path.clone();
     app.queue = vec![first];
     app.play_index(0);
     for truecolor in [true, false] {
         app.truecolor = truecolor;
-        for c in [ColorScheme::Cyan, ColorScheme::Green, ColorScheme::Black] {
+        for &c in ColorScheme::ALL {
             for l in [LayoutStyle::Vinyl, LayoutStyle::Hifi, LayoutStyle::Minimal] {
                 app.settings.appearance.color = c;
                 app.settings.appearance.layout = l;
@@ -331,11 +608,7 @@ fn palette_background_and_16_color_selection() {
     assert_eq!(buf[(99, 29)].bg, Color::Rgb(0x0A, 0x16, 0x0D), "фон зелёной схемы");
     // 16 цветов: выделенный пункт — инверсия + жирный.
     app.truecolor = false;
-    for c in [
-        crate::config::ColorScheme::Cyan,
-        crate::config::ColorScheme::Green,
-        crate::config::ColorScheme::Black,
-    ] {
+    for &c in crate::config::ColorScheme::ALL {
         app.settings.appearance.color = c;
         term.draw(|f| draw::draw(f, &mut app)).unwrap();
         let buf = term.backend().buffer().clone();
@@ -345,6 +618,43 @@ fn palette_background_and_16_color_selection() {
             (0..30).any(|y| (0..100).any(|x| matches!(buf[(x, y)].fg, Color::Rgb(..)) && buf[(x, y)].symbol() != "▀"));
         assert!(!rgb, "в 16-цветном режиме нет RGB-текста");
     }
+}
+
+#[test]
+fn hi_fi_default_and_palette_cycle_in_both_directions() {
+    use crate::config::{ColorScheme, LayoutStyle, Settings};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.set_language(crate::i18n::Lang::Ru);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.settings.appearance.layout, LayoutStyle::Hifi);
+    assert_eq!(ColorScheme::ALL.len(), 11);
+    for &color in ColorScheme::ALL {
+        assert_eq!(app.settings.appearance.color, color);
+        key(&mut app, KeyCode::Char('с')); // Русская раскладка
+    }
+    assert_eq!(app.settings.appearance.color, ColorScheme::Cyan);
+    key(&mut app, KeyCode::Char('s'));
+    app.settings_sel = keys::settings_items()
+        .iter()
+        .position(|i| *i == keys::SettingItem::Color)
+        .unwrap();
+    for &color in ColorScheme::ALL.iter().rev() {
+        key(&mut app, KeyCode::Left);
+        let (saved, warning) = Settings::load(&paths(dir.path()).settings_file());
+        assert!(warning.is_none());
+        assert_eq!(saved.appearance.color, color);
+        assert_eq!(saved.appearance.layout, LayoutStyle::Hifi);
+    }
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Right);
+    }
+    assert!(render(&mut app, 120, 40).contains("Розовый"));
+    app.set_language(crate::i18n::Lang::En);
+    assert!(render(&mut app, 120, 40).contains("Pink"));
+    app.settings.appearance.layout = LayoutStyle::Vinyl;
+    app.reset_settings();
+    assert_eq!(app.settings.appearance.layout, LayoutStyle::Hifi);
 }
 
 #[test]
@@ -362,11 +672,63 @@ fn appearance_switch_is_immediate_and_saved() {
     assert_eq!((saved.appearance.color, saved.appearance.layout), after);
 }
 
+#[cfg(windows)]
+#[test]
+fn bit_perfect_needs_enter_and_preserves_user_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('s'));
+    let old = app.settings.clone();
+    let items = keys::settings_items();
+    let index = items.iter().position(|i| *i == keys::SettingItem::BitPerfect).unwrap();
+    app.settings_sel = index;
+    key(&mut app, KeyCode::Right);
+    assert!(!app.settings.bit_perfect);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.settings.bit_perfect);
+    assert!(render(&mut app, 120, 40).contains("Exclusive"));
+    app.change_volume(-0.2);
+    for item in [keys::SettingItem::WasapiExclusive, keys::SettingItem::Mode] {
+        app.settings_sel = items.iter().position(|i| *i == item).unwrap();
+        key(&mut app, KeyCode::Enter);
+    }
+    let (saved, _) = crate::config::Settings::load(&paths(dir.path()).settings_file());
+    assert!(saved.bit_perfect);
+    app.settings_sel = index;
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.settings, old);
+}
+
+#[cfg(windows)]
+#[test]
+fn wasapi_setting_is_opt_in_persistent_and_independent_of_dsp() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('s'));
+    let mode = app.settings.output_mode;
+    assert!(!app.settings.wasapi_exclusive);
+    app.settings_sel = keys::settings_items()
+        .iter()
+        .position(|i| *i == keys::SettingItem::WasapiExclusive)
+        .unwrap();
+    assert!(render(&mut app, 100, 30).contains("Shared"));
+    key(&mut app, KeyCode::Right);
+    assert!(render(&mut app, 100, 30).contains("Exclusive"));
+    let (saved, _) = crate::config::Settings::load(&paths(dir.path()).settings_file());
+    assert!(saved.wasapi_exclusive);
+    assert_eq!(saved.output_mode, mode);
+    app.reset_settings();
+    assert!(!app.settings.wasapi_exclusive);
+}
+
 #[test]
 fn settings_sections_and_hotkey_editing() {
     use crate::ui::hotkeys::Action;
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.set_language(crate::i18n::Lang::Ru);
     key(&mut app, KeyCode::Esc);
     key(&mut app, KeyCode::Char('s'));
     let s = render(&mut app, 100, 200);
@@ -418,6 +780,7 @@ fn settings_sections_and_hotkey_editing() {
 fn flac_panel_offline_flow() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = library_app(dir.path());
+    app.set_language(crate::i18n::Lang::Ru);
     assert!(!app.settings.network.enabled);
     // «Ещё» → «Найти FLAC ↗».
     key(&mut app, KeyCode::Char('m'));
@@ -468,10 +831,53 @@ fn flac_panel_offline_flow() {
     render(&mut app, 40, 12);
 }
 
+fn wait_import(app: &mut App) {
+    let start = Instant::now();
+    while app.import_progress.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(15), "импорт завис");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn import_single_cue_copies_companions_and_playlist_roundtrips() {
+    use crate::library::m3u;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library_app(dir.path());
+    let dl = dir.path().join("cue import");
+    let flac = dl.join("One.flac");
+    testgen::write_flac_sine(&flac, 48000, 16, 2, 2.0, 440.0, &[]).unwrap();
+    let cue = dl.join("Index.cue");
+    std::fs::write(&cue,"FILE \"One.flac\" WAVE\n TRACK 01 AUDIO\n TITLE \"Part 1\"\n INDEX 01 00:00:00\n TRACK 02 AUDIO\n TITLE \"Part 2\"\n INDEX 01 00:01:00\n").unwrap();
+    std::fs::write(dl.join("One.02.lrc"), "[00:00.00] текст").unwrap();
+    std::fs::write(dl.join("Other.lrc"), "unrelated").unwrap();
+    app.open_prompt(PromptKind::ImportFile, &cue.to_string_lossy());
+    key(&mut app, KeyCode::Enter);
+    wait_import(&mut app);
+    let dest = app.import_dir().unwrap();
+    assert!(dest.join("Index.cue").is_file());
+    assert!(!dest.join("Other.lrc").exists());
+    let second = &app.tracks.iter().find(|t| t.title == "Part 2").unwrap().path;
+    assert_eq!(crate::library::lyrics::Lyrics::load(second, 2).lines[0].1, "текст");
+    let playlist = dest.join("sample.m3u8");
+    m3u::export(
+        &playlist,
+        &[m3u::ExportItem {
+            path: second,
+            duration: 1.0,
+            label: "Part 2".into(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(m3u::import(&playlist).unwrap().0, vec![second.clone()]);
+}
+
 #[test]
 fn import_verifies_and_rescans() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = library_app(dir.path());
+    app.set_language(crate::i18n::Lang::Ru);
     let dl = dir.path().join("Downloads");
     std::fs::create_dir_all(&dl).unwrap();
     let f = dl.join("Новый [24-192].flac");
@@ -486,7 +892,13 @@ fn import_verifies_and_rescans() {
     )
     .unwrap();
     let before = std::fs::read(&f).unwrap();
-    app.import_from_dir(&dl);
+    app.open_prompt(PromptKind::ImportFile, &dl.to_string_lossy());
+    key(&mut app, KeyCode::Enter);
+    assert!(app.import_progress.is_some());
+    key(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.screen, Screen::Mini);
+    key(&mut app, KeyCode::Char('v'));
+    wait_import(&mut app);
     let dst = app.import_dir().unwrap().join(f.file_name().unwrap());
     assert!(dst.exists());
     assert_eq!(std::fs::read(&f).unwrap(), before, "исходник не изменяется");
@@ -495,6 +907,71 @@ fn import_verifies_and_rescans() {
     wait_scan(&mut app, 9);
     assert!(app.tracks.iter().any(|t| t.title == "Импорт"));
     // Повторный импорт той же папки — ничего нового.
-    app.import_from_dir(&dl);
+    app.open_prompt(PromptKind::ImportFile, &dl.to_string_lossy());
+    key(&mut app, KeyCode::Enter);
+    wait_import(&mut app);
     assert!(app.current_message().unwrap().contains("Новых файлов нет"));
+}
+
+#[test]
+fn import_skips_bad_files_and_keeps_original_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.set_language(crate::i18n::Lang::Ru);
+    let dl = dir.path().join("Downloads");
+    let dest = dir.path().join("Music");
+    std::fs::create_dir(&dl).unwrap();
+    let song = dl.join("music.flac");
+    testgen::write_flac_sine(&song, 44_100, 16, 2, 0.3, 440.0, &[]).unwrap();
+    std::fs::write(dl.join("bad.flac"), b"bad").unwrap();
+    app.settings.library.import_dir = Some(dest.clone());
+    app.open_prompt(PromptKind::ImportFile, &dl.to_string_lossy());
+    app.submit_prompt();
+    app.settings.library.import_dir = Some(dir.path().join("other"));
+    wait_import(&mut app);
+    assert_eq!(app.scan_jobs, 0);
+    assert_eq!(app.current_message(), Some("Импортировано: 1 · Ошибок: 1"));
+    assert_eq!(app.verified.len(), 1);
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+    assert!(app.log.iter().any(|m| m.contains("bad.flac")));
+    wait_scan(&mut app, 1);
+    assert!(app.verified.contains_key(&app.tracks[0].path));
+    app.settings.library.import_dir = Some(dest.clone());
+    std::fs::write(&song, b"changed").unwrap();
+    app.open_prompt(PromptKind::ImportFile, &song.to_string_lossy());
+    app.submit_prompt();
+    wait_import(&mut app);
+    assert!(app.current_message().unwrap().contains("Новых файлов нет"));
+    assert_ne!(std::fs::read(dest.join("music.flac")).unwrap(), b"changed");
+}
+
+#[test]
+fn idle_frames_sleep_until_content_changes() {
+    use super::{animating, poll_interval};
+    use crate::audio::PlayState;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.screen = Screen::Main;
+    assert!(!app.tick());
+    assert!(!animating(&app));
+    assert_eq!(poll_interval(&app, false, false), Duration::from_millis(250));
+    app.notify("проверка");
+    app.messages.back_mut().unwrap().0 -= Duration::from_secs(8);
+    assert!(app.tick());
+    assert!(!app.tick());
+    assert_eq!(app.settings.visual.fps, 0);
+    app.status.state = PlayState::Playing;
+    assert_eq!(app.effective_fps(), 60);
+    assert_eq!(poll_interval(&app, true, true), Duration::from_secs_f64(1.0 / 30.0));
+    app.settings.visual.reduce_motion = true;
+    assert_eq!(app.effective_fps(), 30);
+    app.settings.visual.reduce_motion = false;
+    app.settings.visual.fps = 25;
+    app.status.state = PlayState::Playing;
+    assert!(animating(&app));
+    assert_eq!(poll_interval(&app, true, false), Duration::from_millis(40));
+    app.status.state = PlayState::Paused;
+    assert!(!animating(&app));
+    app.screen = Screen::Demo;
+    assert!(animating(&app));
 }

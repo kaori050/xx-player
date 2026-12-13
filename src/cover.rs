@@ -2,7 +2,8 @@
 //! по релизу → (если включено) MusicBrainz + Cover Art Archive. Аудиофайлы не изменяются.
 //! Загрузка идёт в фоновом потоке; устаревшие запросы (сменился трек) отбрасываются.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -115,7 +116,120 @@ pub fn decode_limited(bytes: &[u8]) -> Option<RgbaImage> {
     Some(img.thumbnail(COVER_PX, COVER_PX).to_rgba8())
 }
 
-fn from_tags(track: &Path) -> (Option<RgbaImage>, Option<String>) {
+pub const RAM_LIMIT: usize = 32 << 20;
+
+#[derive(Default)]
+pub struct CacheStats {
+    pub bytes: AtomicU64,
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+}
+
+#[derive(PartialEq)]
+struct FileStamp {
+    path: PathBuf,
+    size: u64,
+    modified: std::time::SystemTime,
+    embedded: bool,
+}
+
+impl FileStamp {
+    fn read(path: &Path, embedded: bool) -> Option<Self> {
+        let md = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_owned(),
+            size: md.len(),
+            modified: md.modified().ok()?,
+            embedded,
+        })
+    }
+}
+
+type Image = Arc<RgbaImage>;
+type TagResult = (Option<Image>, Option<String>);
+
+/// Один владелец в потоке обложек. Ключ по содержимому объединяет одинаковые
+/// картинки из разных FLAC, а метки файлов экономят повторное чтение тегов.
+#[derive(Default)]
+struct Decoded {
+    hash: RandomState,
+    images: VecDeque<(u64, Image)>,
+    files: VecDeque<(FileStamp, Option<u64>, Option<String>)>,
+    bytes: usize,
+    stats: Arc<CacheStats>,
+}
+
+impl Decoded {
+    fn get(&mut self, id: u64) -> Option<Image> {
+        let i = self.images.iter().position(|e| e.0 == id)?;
+        let entry = self.images.remove(i)?;
+        let img = entry.1.clone();
+        self.images.push_front(entry);
+        self.stats.hits.fetch_add(1, Ordering::Relaxed);
+        Some(img)
+    }
+
+    fn decode(&mut self, data: &[u8]) -> Option<Image> {
+        let id = self.hash.hash_one(data);
+        if let Some(img) = self.get(id) {
+            return Some(img);
+        }
+        self.stats.misses.fetch_add(1, Ordering::Relaxed);
+        let img = Arc::new(decode_limited(data)?);
+        self.bytes += img.len();
+        self.images.push_front((id, img.clone()));
+        while self.bytes > RAM_LIMIT || self.images.len() > 64 {
+            self.bytes -= self.images.pop_back().unwrap().1.len();
+        }
+        self.stats.bytes.store(self.bytes as u64, Ordering::Relaxed);
+        Some(img)
+    }
+
+    fn lookup(&mut self, stamp: &FileStamp) -> Option<TagResult> {
+        let i = self.files.iter().position(|e| &e.0 == stamp)?;
+        let entry = self.files.remove(i)?;
+        let image = match entry.1 {
+            Some(id) => Some(self.get(id)?),
+            None => None,
+        };
+        let mbid = entry.2.clone();
+        self.files.push_front(entry);
+        Some((image, mbid))
+    }
+
+    fn remember(&mut self, stamp: FileStamp, image: Option<&Image>, mbid: Option<String>) {
+        let id = image.and_then(|img| self.images.iter().find(|(_, v)| Arc::ptr_eq(img, v)).map(|e| e.0));
+        self.files
+            .retain(|(s, _, _)| s.path != stamp.path || s.embedded != stamp.embedded);
+        self.files.push_front((stamp, id, mbid));
+        self.files.truncate(256);
+    }
+
+    fn file(&mut self, path: &Path) -> Option<Image> {
+        let stamp = FileStamp::read(path, false)?;
+        if let Some((Some(image), _)) = self.lookup(&stamp) {
+            return Some(image);
+        }
+        let image = self.decode(&std::fs::read(path).ok()?)?;
+        self.remember(stamp, Some(&image), None);
+        Some(image)
+    }
+
+    fn clear(&mut self) {
+        self.images.clear();
+        self.files.clear();
+        self.bytes = 0;
+        self.stats.bytes.store(0, Ordering::Relaxed);
+        self.stats.hits.store(0, Ordering::Relaxed);
+        self.stats.misses.store(0, Ordering::Relaxed);
+    }
+}
+
+fn from_tags(track: &Path, cache: &mut Decoded) -> TagResult {
+    let stamp = FileStamp::read(track, true);
+    if let Some(hit) = stamp.as_ref().and_then(|s| cache.lookup(s)) {
+        return hit;
+    }
     let Ok(tagged) = lofty::read_from_path(track) else {
         return (None, None);
     };
@@ -128,50 +242,41 @@ fn from_tags(track: &Path) -> (Option<RgbaImage>, Option<String>) {
                 .filter(|s| musicbrainz::is_mbid(s));
         }
     }
-    for tag in tagged.tags() {
+    let image = tagged.tags().iter().find_map(|tag| {
         let pics = tag.pictures();
         let pic = pics
             .iter()
             .find(|p| p.pic_type() == PictureType::CoverFront)
             .or_else(|| pics.first());
-        if let Some(p) = pic
-            && let Some(c) = decode_limited(p.data())
-        {
-            return (Some(c), mbid);
-        }
+        cache.decode(pic?.data())
+    });
+    if let Some(stamp) = stamp {
+        cache.remember(stamp, image.as_ref(), mbid.clone());
     }
-    (None, mbid)
+    (image, mbid)
 }
 
-fn from_folder(track: &Path) -> Option<RgbaImage> {
+fn from_folder(track: &Path, cache: &mut Decoded) -> Option<Image> {
     let dir = track.parent()?;
-    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
+    let names = ["cover", "folder", "front", "album", "albumart"];
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
         .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
-    for name in ["cover", "folder", "front", "album", "albumart"] {
-        for p in &entries {
-            let stem = p
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let ext = p
-                .extension()
-                .map(|s| s.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if stem == name && matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
-                let md = std::fs::metadata(p).ok()?;
-                if md.len() > coverart::MAX_BYTES * 2 {
-                    continue;
-                }
-                if let Some(c) = std::fs::read(p).ok().and_then(|b| decode_limited(&b)) {
-                    return Some(c);
-                }
+        .filter_map(|entry| {
+            let p = entry.ok()?.path();
+            let ext = p.extension()?;
+            if !["jpg", "jpeg", "png"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+                return None;
             }
-        }
-    }
-    None
+            let stem = p.file_stem()?;
+            let rank = names.iter().position(|name| stem.eq_ignore_ascii_case(name))?;
+            if std::fs::metadata(&p).ok()?.len() > coverart::MAX_BYTES * 2 {
+                return None;
+            }
+            Some((rank, p))
+        })
+        .collect();
+    entries.sort_by_key(|e| e.0);
+    entries.iter().find_map(|(_, path)| cache.file(path))
 }
 
 pub struct CoverJob {
@@ -193,6 +298,7 @@ pub enum CoverCommand {
 }
 
 pub struct CoverService {
+    pub stats: Arc<CacheStats>,
     tx: Sender<CoverCommand>,
     pub results: Receiver<CoverResult>,
     pub latest: Arc<AtomicU64>,
@@ -209,10 +315,13 @@ impl CoverService {
         let lt = latest.clone();
         let cd = cache_dir.clone();
         let http_cache = data_dir.join("http-cache");
+        let decoded = Decoded::default();
+        let stats = decoded.stats.clone();
         std::thread::Builder::new()
             .name("xx-covers".into())
             .spawn(move || {
                 let mut w = Worker {
+                    decoded,
                     cache_dir: cd,
                     choices_path: choices_path.clone(),
                     choices: Choices::load(&choices_path),
@@ -238,6 +347,7 @@ impl CoverService {
             })
             .expect("поток обложек");
         Self {
+            stats,
             tx,
             results,
             latest,
@@ -260,6 +370,7 @@ impl CoverService {
 }
 
 struct Worker {
+    decoded: Decoded,
     cache_dir: PathBuf,
     choices_path: PathBuf,
     choices: Choices,
@@ -284,13 +395,11 @@ impl Worker {
         &self.http.as_ref().unwrap().1
     }
 
-    fn cached(&self, mbid: &str) -> Option<RgbaImage> {
+    fn cached(&mut self, mbid: &str) -> Option<Image> {
         if !musicbrainz::is_mbid(mbid) {
             return None;
         }
-        std::fs::read(self.cache_dir.join(format!("{mbid}.jpg")))
-            .ok()
-            .and_then(|b| decode_limited(&b))
+        self.decoded.file(&self.cache_dir.join(format!("{mbid}.jpg")))
     }
 
     fn store(&self, mbid: &str, bytes: &[u8]) {
@@ -323,6 +432,7 @@ impl Worker {
                 self.choices.save(&self.choices_path);
             }
             CoverCommand::ClearCache => {
+                self.decoded.clear();
                 let _ = std::fs::remove_dir_all(&self.cache_dir);
                 self.choices.auto.clear();
                 self.choices.save(&self.choices_path);
@@ -344,15 +454,15 @@ impl Worker {
             candidates: vec![],
             message: None,
         };
-        let done = |mut r: CoverResult, img: RgbaImage, src: CoverSource| {
-            r.image = Some(Arc::new(img));
+        let done = |mut r: CoverResult, img: Image, src: CoverSource| {
+            r.image = Some(img);
             r.source = src;
             r
         };
         // 1. Ручной выбор.
         match self.choices.manual.get(&key).cloned() {
             Some(Choice::File(p)) => {
-                if let Some(img) = std::fs::read(&p).ok().and_then(|b| decode_limited(&b)) {
+                if let Some(img) = self.decoded.file(&p) {
                     return done(res, img, CoverSource::Manual);
                 }
             }
@@ -363,7 +473,7 @@ impl Worker {
                 if job.online {
                     match coverart::fetch_front(self.http(&job.contact), &mbid) {
                         Ok(bytes) => {
-                            if let Some(img) = decode_limited(&bytes) {
+                            if let Some(img) = self.decoded.decode(&bytes) {
                                 self.store(&mbid, &bytes);
                                 return done(res, img, CoverSource::Manual);
                             }
@@ -376,11 +486,11 @@ impl Worker {
             None => {}
         }
         // 2. Теги, 3. файл рядом.
-        let (tag_img, tag_mbid) = from_tags(&job.track);
+        let (tag_img, tag_mbid) = from_tags(&job.track, &mut self.decoded);
         if let Some(img) = tag_img {
             return done(res, img, CoverSource::Tag);
         }
-        if let Some(img) = from_folder(&job.track) {
+        if let Some(img) = from_folder(&job.track, &mut self.decoded) {
             return done(res, img, CoverSource::Folder);
         }
         // 4. Кэш по релизу (MBID из тегов или найденный ранее).
@@ -419,7 +529,7 @@ impl Worker {
             return res;
         }
         match coverart::fetch_front(self.http(&job.contact), &mbid) {
-            Ok(bytes) => match decode_limited(&bytes) {
+            Ok(bytes) => match self.decoded.decode(&bytes) {
                 Some(img) => {
                     self.store(&mbid, &bytes);
                     self.choices.auto.insert(key, mbid);
@@ -472,6 +582,52 @@ pub fn pick_release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_reuses_embedded_and_folder_art_and_detects_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Decoded::default();
+        let cover = crate::testgen::cover_png(32, [25, 15, 250]);
+        let track = dir.path().join("a.flac");
+        let other = dir.path().join("b.flac");
+        for p in [&track, &other] {
+            crate::testgen::write_flac_with_picture(p, 44100, 16, 1, &[0.0; 512], &[], Some(&cover)).unwrap();
+        }
+        let image = from_tags(&track, &mut cache).0.unwrap();
+        for p in [&track, &other] {
+            assert!(Arc::ptr_eq(&image, &from_tags(p, &mut cache).0.unwrap()));
+        }
+        let file = dir.path().join("folder.PNG");
+        std::fs::write(&file, &cover).unwrap();
+        assert!(Arc::ptr_eq(&image, &from_folder(&other, &mut cache).unwrap()));
+        assert!(Arc::ptr_eq(&image, &cache.file(&file).unwrap()));
+        assert_eq!(cache.stats.misses.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.stats.hits.load(Ordering::Relaxed), 4);
+        std::fs::write(&file, crate::testgen::cover_png(128, [0, 255, 0])).unwrap();
+        let changed = cache.file(&file).unwrap();
+        assert!(!Arc::ptr_eq(&image, &changed));
+        cache.clear();
+        assert_eq!(cache.stats.bytes.load(Ordering::Relaxed), 0);
+        assert!(!Arc::ptr_eq(&changed, &cache.file(&file).unwrap()));
+    }
+
+    #[test]
+    fn decoded_evicts_least_recently_used_within_memory_budget() {
+        let mut cache = Decoded::default();
+        let picture = |n: u8| crate::testgen::cover_png(16, [3 * n, 44, 22]);
+        let first = cache.decode(&picture(0)).unwrap();
+        let second = cache.decode(&picture(1)).unwrap();
+        let count = (RAM_LIMIT / first.len()).min(64);
+        for n in 2..count {
+            cache.decode(&picture(n as u8)).unwrap();
+        }
+        assert!(Arc::ptr_eq(&first, &cache.decode(&picture(0)).unwrap()));
+        cache.decode(&picture(count as u8)).unwrap();
+        assert!(Arc::ptr_eq(&first, &cache.decode(&picture(0)).unwrap()));
+        assert!(!Arc::ptr_eq(&second, &cache.decode(&picture(1)).unwrap()));
+        assert!(cache.bytes <= RAM_LIMIT);
+        assert_eq!(cache.images.len(), count);
+    }
 
     #[test]
     fn limits_reject_oversized_image_header() {

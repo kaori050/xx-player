@@ -10,15 +10,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::ui::mouse::{Panel, Target};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Tabs};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
+use crate::i18n::{Lang, tr};
 use crate::net::musicbrainz::MbTrack;
 use crate::search::providers::{LocalTrack, Query, STORES, store_link};
 use crate::search::worker::{Job, SearchWorker, Update};
@@ -303,14 +305,18 @@ impl App {
         self.flac = Some(FlacPanel::new(self, &initial));
     }
 
-    pub fn tick_flac(&mut self) {
-        let net = self.settings.network.clone();
-        if let Some(p) = &mut self.flac {
-            if p.due.is_some_and(|d| Instant::now() >= d) {
-                p.run(&net);
-            }
-            p.poll();
+    pub fn tick_flac(&mut self) -> bool {
+        let Some(p) = &mut self.flac else { return false };
+        let due = p.due.is_some_and(|d| Instant::now() >= d);
+        if due {
+            p.run(&self.settings.network);
         }
+        let changed = p.poll() || due;
+        if changed {
+            // Новые ответы могут переставить строки между двумя нажатиями.
+            self.mouse.cancel();
+        }
+        changed
     }
 }
 
@@ -511,26 +517,28 @@ pub fn handle_key(app: &mut App, k: KeyEvent) {
 
 // ------------------------------------------------------------------ отрисовка
 
-fn result_line(r: &SearchResult, width: usize) -> Line<'static> {
+fn result_line(r: &SearchResult, width: usize, lang: Lang) -> Line<'static> {
     let t = th();
     let tag = match r.kind {
         ResultKind::ConfirmedOffer => "●",
         ResultKind::ReleaseLink => "○",
         ResultKind::ExternalSearch => "↗",
     };
-    let statuses = r.statuses().join(" · ");
+    let statuses = r.statuses(lang).join(" · ");
     let q = if r.quality.confirmed {
-        r.quality.describe()
+        r.quality.describe(lang)
     } else {
-        "не указано".into()
+        tr(lang, "not_set").into()
     };
-    let right = format!("{} · {}", r.source.label(), statuses);
+    let right = format!("{} · {}", r.source.label(lang), statuses);
     let mut main = if r.artist.is_empty() {
         r.title.clone()
     } else {
         format!("{} — {}", r.artist, r.title)
     };
-    if !r.detail.is_empty() {
+    if r.copy_query {
+        main.push_str(&format!("  ({})", tr(lang, "flac_copy_hint")));
+    } else if !r.detail.is_empty() {
         main.push_str(&format!("  ({})", r.detail));
     }
     if !r.edition.is_empty() {
@@ -560,7 +568,7 @@ fn result_line(r: &SearchResult, width: usize) -> Line<'static> {
     ])
 }
 
-pub fn draw(f: &mut Frame, app: &App, area: Rect) {
+pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(p) = &app.flac else { return };
     let t = th();
     let r = Rect {
@@ -611,13 +619,18 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
     let _ = label;
 
     // Вкладки + состояние.
-    let tabs = Tabs::new(vec![
-        Line::from(app.t("flac_tab_releases")),
-        Line::from(app.t("flac_tab_tracks")),
-    ])
-    .select(if p.tab == Tab::Releases { 0 } else { 1 })
-    .highlight_style(t.badge())
-    .divider("│");
+    let titles = [app.t("flac_tab_releases"), app.t("flac_tab_tracks")];
+    if p.release.is_none() {
+        app.mouse.tabs(
+            rows[1],
+            &titles,
+            &[Target::FlacTab(Tab::Releases), Target::FlacTab(Tab::Tracks)],
+        );
+    }
+    let tabs = Tabs::new(titles)
+        .select(if p.tab == Tab::Releases { 0 } else { 1 })
+        .highlight_style(t.badge())
+        .divider("│");
     f.render_widget(tabs, rows[1]);
     let mut state = vec![];
     if p.offline {
@@ -629,11 +642,15 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
         state.push(format!(
             "{}: {}",
             app.t("flac_loading"),
-            p.pending.iter().map(|s| s.label()).collect::<Vec<_>>().join(", ")
+            p.pending
+                .iter()
+                .map(|s| s.label(app.settings.language))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     for (s, e) in &p.errors {
-        state.push(format!("{}: {e}", s.label()));
+        state.push(format!("{}: {e}", s.label(app.settings.language)));
     }
     let st = format!("{} {} · {}", app.t("flac_page"), p.page + 1, state.join(" · "));
     let tw = 34u16.min(rows[1].width);
@@ -732,20 +749,28 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
             };
             vec![ListItem::new(Span::styled(msg, Style::default().fg(t.dim)))]
         } else {
-            p.shown.iter().map(|r| ListItem::new(result_line(r, w))).collect()
+            p.shown
+                .iter()
+                .map(|r| ListItem::new(result_line(r, w, app.settings.language)))
+                .collect()
         };
-        let mut ls = ListState::default().with_selected(p.sel);
+        let mut ls = app.mouse.state(Panel::Flac, p.sel, p.shown.len(), rows[3]);
         f.render_stateful_widget(
             List::new(items).highlight_style(t.sel()).highlight_symbol("›"),
             rows[3],
             &mut ls,
         );
+        app.mouse.rows(Panel::Flac, rows[3], ls.offset(), p.shown.len());
     }
 
     // Подробности выбранного.
     let det = match p.selected() {
         Some(r) => {
-            let mut s = format!("{} · {}", r.source.label(), r.url.clone().unwrap_or_default());
+            let mut s = format!(
+                "{} · {}",
+                r.source.label(app.settings.language),
+                r.url.clone().unwrap_or_default()
+            );
             if r.copy_query {
                 s.push_str(&format!(" · {}", app.t("flac_copy_hint")));
             }

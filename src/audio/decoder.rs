@@ -30,8 +30,14 @@ pub struct Decoder {
     time_base: Option<TimeBase>,
     pub info: SourceInfo,
     buf: Vec<f32>,
+    exact_bits: Option<u32>,
+    pcm: Vec<i32>,
     /// Позиция (сек) первого кадра последнего блока.
     pub last_pts_secs: f64,
+    skip_frames: usize,
+    start_frame: u64,
+    segment_frames: Option<u64>,
+    remaining: Option<u64>,
     eof: bool,
     pub decode_errors: u32,
 }
@@ -63,6 +69,8 @@ fn codec_name(path: &Path, id: AudioCodecId) -> String {
 
 impl Decoder {
     pub fn open(path: &Path) -> Result<Self> {
+        let segment = crate::library::cue::Segment::parse(path);
+        let path = crate::library::cue::source(path);
         let file = File::open(path).with_context(|| format!("не удалось открыть {}", path.display()))?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
@@ -100,17 +108,64 @@ impl Decoder {
             sample_format: params.sample_format.map(|f| format!("{f:?}")).unwrap_or_default(),
             duration_secs,
         };
-        Ok(Self {
+        let track_frames = track.num_frames;
+        let mut result = Self {
             track_id: track.id,
             format,
             decoder,
             time_base,
             info,
             buf: Vec::with_capacity(8192),
+            exact_bits: None,
+            pcm: Vec::new(),
             last_pts_secs: 0.0,
+            skip_frames: 0,
+            start_frame: 0,
+            segment_frames: None,
+            remaining: None,
             eof: false,
             decode_errors: 0,
-        })
+        };
+        if let Some(segment) = segment {
+            let (start, end) = segment.frames(sample_rate);
+            result.start_frame = start;
+            let end = end.or(track_frames);
+            if let Some(end) = end {
+                anyhow::ensure!(
+                    end > result.start_frame && track_frames.is_none_or(|n| end <= n),
+                    "CUE: неверные границы"
+                );
+                let frames = end - result.start_frame;
+                result.segment_frames = Some(frames);
+                result.remaining = Some(frames);
+                result.info.duration_secs = Some(frames as f64 / sample_rate as f64);
+            }
+            if result.start_frame > 0 {
+                result.seek(0.0)?;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Проверяем идентификатор кодека, а не расширение или название контейнера.
+    pub fn require_exact_pcm(&mut self) -> Result<u32> {
+        use symphonia::core::codecs::audio::well_known::*;
+        let params = self.decoder.codec_params();
+        let bits = match params.codec {
+            CODEC_ID_FLAC | CODEC_ID_ALAC => params.bits_per_sample.or(self.info.bits_per_sample),
+            CODEC_ID_PCM_S16LE | CODEC_ID_PCM_S16BE => Some(16),
+            CODEC_ID_PCM_S24LE | CODEC_ID_PCM_S24BE => Some(24),
+            _ => None,
+        };
+        let Some(bits @ (16 | 24)) = bits else {
+            anyhow::bail!("Bit-perfect: требуется FLAC, ALAC или целочисленный PCM с разрядностью 16 или 24 бита");
+        };
+        anyhow::ensure!(
+            (1..=2).contains(&self.info.channels),
+            "Bit-perfect: поддерживаются моно и стерео"
+        );
+        self.exact_bits = Some(bits);
+        Ok(bits)
     }
 
     fn ts_to_secs(&self, ts: Timestamp) -> f64 {
@@ -122,7 +177,7 @@ impl Decoder {
 
     /// Следующий блок interleaved f32 в каналах исходника. `None` — конец файла.
     pub fn next_block(&mut self) -> Result<Option<&[f32]>> {
-        if self.eof {
+        if self.eof || self.remaining == Some(0) {
             return Ok(None);
         }
         loop {
@@ -133,6 +188,7 @@ impl Decoder {
                     return Ok(None);
                 }
                 Err(SymError::ResetRequired) => {
+                    anyhow::ensure!(self.exact_bits.is_none(), "Bit-perfect: формат потока изменился");
                     self.eof = true;
                     return Ok(None);
                 }
@@ -153,11 +209,45 @@ impl Decoder {
                         continue;
                     }
                     self.buf.resize(n, 0.0);
-                    audio.copy_to_slice_interleaved(&mut self.buf[..]);
-                    self.last_pts_secs = pts;
-                    return Ok(Some(&self.buf[..]));
+                    if let Some(bits) = self.exact_bits {
+                        anyhow::ensure!(
+                            audio.spec().rate() == self.info.sample_rate
+                                && audio.spec().channels().count() == self.info.channels,
+                            "Bit-perfect: параметры декодера изменились"
+                        );
+                        // Symphonia выравнивает целые сэмплы по старшим битам i32.
+                        // После этой проверки нормализация степенью двойки обратима в f32.
+                        self.pcm.resize(n, 0);
+                        audio.copy_to_slice_interleaved(&mut self.pcm[..]);
+                        let mask = (1_i32 << (32 - bits)) - 1;
+                        for (&sample, out) in self.pcm.iter().zip(&mut self.buf) {
+                            anyhow::ensure!(
+                                sample & mask == 0,
+                                "Bit-perfect: разрядность PCM не совпадает с заявленной"
+                            );
+                            *out = sample as f32 * (1.0 / 2147483648.0);
+                        }
+                    } else {
+                        audio.copy_to_slice_interleaved(&mut self.buf[..]);
+                    }
+                    let skip = self.skip_frames.min(n / self.info.channels);
+                    self.skip_frames -= skip;
+                    let offset = skip * self.info.channels;
+                    if offset == n {
+                        continue;
+                    }
+                    self.last_pts_secs = pts + (skip as f64 - self.start_frame as f64) / self.info.sample_rate as f64;
+                    let count = if let Some(left) = &mut self.remaining {
+                        let take = (*left).min(((n - offset) / self.info.channels) as u64);
+                        *left -= take;
+                        take as usize * self.info.channels
+                    } else {
+                        n - offset
+                    };
+                    return Ok(Some(&self.buf[offset..offset + count]));
                 }
                 Err(SymError::DecodeError(_)) | Err(SymError::IoError(_)) => {
+                    anyhow::ensure!(self.exact_bits.is_none(), "Bit-perfect: повреждённый пакет");
                     // Повреждённый пакет: пропускаем, но не бесконечно.
                     self.decode_errors += 1;
                     if self.decode_errors > 500 {
@@ -172,7 +262,8 @@ impl Decoder {
 
     /// Перемотка. Возвращает фактическую позицию в секундах.
     pub fn seek(&mut self, secs: f64) -> Result<f64> {
-        let secs = secs.max(0.0);
+        let rate = self.info.sample_rate as f64;
+        let secs = secs.max(0.0) + self.start_frame as f64 / rate;
         let time = Time::try_from_secs_f64(secs).unwrap_or(Time::ZERO);
         let seeked = self
             .format
@@ -187,8 +278,13 @@ impl Decoder {
         self.decoder.reset();
         self.eof = false;
         let actual = self.ts_to_secs(seeked.actual_ts);
-        self.last_pts_secs = actual;
-        Ok(actual)
+        // После освобождения WASAPI на паузе не проигрывать начало пакета повторно.
+        self.skip_frames = ((secs - actual).max(0.0) * rate).round() as usize;
+        self.last_pts_secs = (actual + self.skip_frames as f64 / rate - self.start_frame as f64 / rate).max(0.0);
+        self.remaining = self
+            .segment_frames
+            .map(|frames| frames.saturating_sub((self.last_pts_secs * rate).round() as u64));
+        Ok(self.last_pts_secs)
     }
 }
 
@@ -218,6 +314,31 @@ mod tests {
         }
         assert_eq!(total, 96_000 * 3 / 2 * 2);
         assert!((peak - 0.5).abs() < 0.01, "peak {peak}");
+    }
+
+    #[test]
+    fn bit_perfect_refuses_32_bit_pcm_in_float_pipeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("32.wav");
+        testgen::write_wav(&p, 48000, 32, 2, &[0.1; 2048]).unwrap();
+        let mut d = Decoder::open(&p).unwrap();
+        assert!(d.require_exact_pcm().is_err());
+    }
+
+    #[test]
+    fn flac_resume_does_not_repeat_the_start_of_a_packet() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("resume.flac");
+        testgen::write_flac_sine(&p, 48000, 16, 2, 1.0, 440.0, &[]).unwrap();
+        let mut d = Decoder::open(&p).unwrap();
+        let mut samples = Vec::new();
+        while let Some(block) = d.next_block().unwrap() {
+            samples.extend_from_slice(block);
+        }
+        let frame = 9437;
+        d.seek(frame as f64 / 48000.0).unwrap();
+        let next = d.next_block().unwrap().unwrap();
+        assert_eq!(next, &samples[frame * 2..frame * 2 + next.len()]);
     }
 
     #[test]

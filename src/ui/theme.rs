@@ -27,55 +27,51 @@ pub struct Theme {
 impl Theme {
     pub fn new(scheme: ColorScheme, truecolor: bool) -> Self {
         if truecolor {
-            match scheme {
-                ColorScheme::Cyan => Theme {
-                    scheme,
-                    truecolor,
-                    accent: Color::Rgb(0x00, 0xCF, 0xFF),
-                    bg: Color::Rgb(0x07, 0x13, 0x1F),
-                    fg: Color::Rgb(0xDD, 0xEE, 0xF5),
-                    dim: Color::Rgb(0x6B, 0x86, 0x99),
-                    faint: Color::Rgb(0x1E, 0x33, 0x45),
-                    panel: Color::Rgb(0x0C, 0x1D, 0x2C),
-                    sel_bg: Color::Rgb(0x0B, 0x3D, 0x55),
-                    warn: Color::Rgb(0xFF, 0xC8, 0x3D),
-                    err: Color::Rgb(0xFF, 0x55, 0x55),
-                    ok: Color::Rgb(0x4C, 0xE0, 0x9A),
-                },
-                ColorScheme::Green => Theme {
-                    scheme,
-                    truecolor,
-                    accent: Color::Rgb(0x39, 0xFF, 0x14),
-                    bg: Color::Rgb(0x0A, 0x16, 0x0D),
-                    fg: Color::Rgb(0xD8, 0xF5, 0xD0),
-                    dim: Color::Rgb(0x6A, 0x8F, 0x66),
-                    faint: Color::Rgb(0x1C, 0x33, 0x1F),
-                    panel: Color::Rgb(0x10, 0x20, 0x13),
-                    sel_bg: Color::Rgb(0x1A, 0x4A, 0x14),
-                    warn: Color::Rgb(0xF5, 0xD0, 0x3B),
-                    err: Color::Rgb(0xFF, 0x5A, 0x4A),
-                    ok: Color::Rgb(0x39, 0xFF, 0x14),
-                },
-                ColorScheme::Black => Theme {
-                    scheme,
-                    truecolor,
-                    accent: Color::Rgb(0xF0, 0xF0, 0xF0),
-                    bg: Color::Rgb(0, 0, 0),
-                    fg: Color::Rgb(0xF0, 0xF0, 0xF0),
-                    dim: Color::Rgb(0xA3, 0xA3, 0xA3),
-                    faint: Color::Rgb(0x2A, 0x2A, 0x2A),
-                    panel: Color::Rgb(0x0E, 0x0E, 0x0E),
-                    sel_bg: Color::Rgb(0x3A, 0x3A, 0x3A),
-                    warn: Color::Rgb(0xE8, 0xC5, 0x6A),
-                    err: Color::Rgb(0xFF, 0x6B, 0x6B),
-                    ok: Color::Rgb(0xC8, 0xC8, 0xC8),
-                },
+            use ColorScheme::*;
+            // Цвета в формате RRGGBB. Порядок соответствует полям Theme.
+            #[rustfmt::skip]
+            let colors = match scheme {
+                //              акцент    фон       текст     подпись   шкала     дисплей   выбор     предупр.  ошибка    успех
+                Cyan         => [0x00CFFF, 0x07131F, 0xDDEEF5, 0x6B8699, 0x1E3345, 0x0C1D2C, 0x0B3D55, 0xFFC83D, 0xFF5555, 0x4CE09A],
+                Green        => [0x39FF14, 0x0A160D, 0xD8F5D0, 0x6A8F66, 0x1C331F, 0x102013, 0x1A4A14, 0xF5D03B, 0xFF5A4A, 0x39FF14],
+                Black        => [0xF0F0F0, 0x000000, 0xF0F0F0, 0xA3A3A3, 0x2A2A2A, 0x0E0E0E, 0x3A3A3A, 0xE8C56A, 0xFF6B6B, 0xC8C8C8],
+                Pink         => [0xFF82C3, 0x1C0C19, 0xFFEAF5, 0xBF93AB, 0x482338, 0x2A1123, 0x612345, 0xFFDA72, 0xFF645C, 0x58EDCA],
+                Red          => [0xFF626C, 0x1A090E, 0xFFEAEA, 0xBE9398, 0x442024, 0x2C1016, 0x601C29, 0xFFD65C, 0xFF9C72, 0x62EAB7],
+                Purple       => [0xC397FF, 0x130D22, 0xF0E9FF, 0xAC9DC9, 0x352654, 0x201638, 0x45276C, 0xFFD074, 0xFF6E98, 0x50E5C0],
+                ElectricBlue => [0x69A6FF, 0x070F24, 0xE4EEFF, 0x91A7D2, 0x203761, 0x0E1B38, 0x193B78, 0xFFD05D, 0xFF6C85, 0x41EBCF],
+                Mint         => [0x54F5C1, 0x061713, 0xDFFFF5, 0x85B7A5, 0x174339, 0x0D271F, 0x115247, 0xFFD074, 0xFF7882, 0x9BFF91],
+                Amber        => [0xFFCB49, 0x1A1106, 0xFFF0D0, 0xC1A478, 0x463518, 0x2A1D0D, 0x5E3F0C, 0xFF9446, 0xFF6460, 0xA6F48A],
+                Tangerine    => [0xFF9249, 0x1D0F0A, 0xFFEBDD, 0xC49B88, 0x4C2B1D, 0x2C1911, 0x643017, 0xFFE57A, 0xFF646C, 0x54EBB8],
+                Lime         => [0xC3F956, 0x111607, 0xF2FBD8, 0xA6B58A, 0x32411A, 0x1B250C, 0x3A500F, 0xFFBE55, 0xFF7676, 0x5EF6B2],
+            };
+            let [accent, bg, fg, dim, faint, panel, sel_bg, warn, err, ok] = colors.map(Color::from_u32);
+            Theme {
+                scheme,
+                truecolor,
+                accent,
+                bg,
+                fg,
+                dim,
+                faint,
+                panel,
+                sel_bg,
+                warn,
+                err,
+                ok,
             }
         } else {
             let (accent, dim) = match scheme {
                 ColorScheme::Cyan => (Color::LightCyan, Color::DarkGray),
                 ColorScheme::Green => (Color::LightGreen, Color::DarkGray),
                 ColorScheme::Black => (Color::White, Color::Gray),
+                ColorScheme::Pink => (Color::LightMagenta, Color::DarkGray),
+                ColorScheme::Red => (Color::Red, Color::Gray),
+                ColorScheme::Purple => (Color::Magenta, Color::Gray),
+                ColorScheme::ElectricBlue => (Color::LightBlue, Color::Gray),
+                ColorScheme::Mint => (Color::Cyan, Color::Gray),
+                ColorScheme::Amber => (Color::Yellow, Color::DarkGray),
+                ColorScheme::Tangerine => (Color::LightRed, Color::DarkGray),
+                ColorScheme::Lime => (Color::LightYellow, Color::Gray),
             };
             Theme {
                 scheme,
@@ -130,6 +126,11 @@ impl Theme {
 pub fn detect_truecolor() -> bool {
     if let Ok(v) = std::env::var("XX_PLAYER_COLORS") {
         return v != "16";
+    }
+    // При запуске exe напрямую Windows Terminal не всегда передаёт WT_SESSION.
+    #[cfg(windows)]
+    if ratatui::crossterm::ansi_support::supports_ansi() {
+        return true;
     }
     let ct = std::env::var("COLORTERM").unwrap_or_default().to_lowercase();
     if ct.contains("truecolor") || ct.contains("24bit") {
@@ -186,7 +187,7 @@ mod tests {
 
     #[test]
     fn selection_visible_in_16_colors() {
-        for s in [ColorScheme::Cyan, ColorScheme::Green, ColorScheme::Black] {
+        for &s in ColorScheme::ALL {
             let t = Theme::new(s, false);
             assert!(t.sel().add_modifier.contains(Modifier::REVERSED));
             assert!(!matches!(t.accent, Color::Rgb(..)));

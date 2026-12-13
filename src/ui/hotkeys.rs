@@ -5,6 +5,36 @@ use std::collections::BTreeMap;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+/// Позиции клавиш стандартной ЙЦУКЕН. Текстовые поля получают исходные символы.
+fn qwerty(c: char, shift: bool) -> char {
+    if c.is_ascii() {
+        return c;
+    }
+    if c == '№' {
+        return '#';
+    }
+    const RU: &str = "ёйцукенгшщзхъфывапролджэячсмитьбю";
+    const EN: &[u8; 33] = b"`qwertyuiop[]asdfghjkl;'zxcvbnm,.";
+    const SHIFTED: &[u8; 33] = b"~QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>";
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    let Some(i) = RU.chars().position(|ch| ch == lower) else {
+        return c;
+    };
+    let row = if shift || c.is_uppercase() { SHIFTED } else { EN };
+    row[i] as char
+}
+
+pub(super) fn command_key(mut k: KeyEvent) -> KeyEvent {
+    if let KeyCode::Char(c) = k.code {
+        let mapped = qwerty(c, k.modifiers.contains(KeyModifiers::SHIFT));
+        if mapped.is_ascii_uppercase() {
+            k.modifiers.insert(KeyModifiers::SHIFT);
+        }
+        k.code = KeyCode::Char(mapped.to_ascii_lowercase());
+    }
+    k
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
     PlayPause,
@@ -16,6 +46,10 @@ pub enum Action {
     Prev,
     Search,
     FlacSearch,
+    Favorite,
+    Lyrics,
+    Sleep,
+    Diagnostics,
     More,
     AddQueue,
     AddPlaylist,
@@ -45,6 +79,10 @@ pub const ACTIONS: &[Action] = &[
     Action::Prev,
     Action::Search,
     Action::FlacSearch,
+    Action::Favorite,
+    Action::Lyrics,
+    Action::Sleep,
+    Action::Diagnostics,
     Action::More,
     Action::AddQueue,
     Action::AddPlaylist,
@@ -77,6 +115,10 @@ impl Action {
             Action::Prev => "prev",
             Action::Search => "search",
             Action::FlacSearch => "flac_search",
+            Action::Favorite => "favorite",
+            Action::Lyrics => "lyrics",
+            Action::Sleep => "sleep",
+            Action::Diagnostics => "diagnostics",
             Action::More => "more",
             Action::AddQueue => "add_queue",
             Action::AddPlaylist => "add_playlist",
@@ -112,6 +154,10 @@ impl Action {
             Action::Prev => "p",
             Action::Search => "/",
             Action::FlacSearch => "shift+f",
+            Action::Favorite => "h",
+            Action::Lyrics => "y",
+            Action::Sleep => "t",
+            Action::Diagnostics => "f3",
             Action::More => "m",
             Action::AddQueue => "a",
             Action::AddPlaylist => "l",
@@ -145,6 +191,7 @@ impl KeySpec {
     /// Нормализация события: заглавная буква = shift + строчная; для прочих символов
     /// shift не учитывается (терминалы присылают его по-разному для «?», «+»).
     pub fn from_event(k: &KeyEvent) -> Self {
+        let k = command_key(*k);
         let mut shift = k.modifiers.contains(KeyModifiers::SHIFT);
         let code = match k.code {
             KeyCode::Char(c) if c.is_alphabetic() => {
@@ -214,7 +261,7 @@ impl KeySpec {
                 KeyCode::F(k[1..].parse().ok()?)
             }
             k if k.chars().count() == 1 => {
-                let c = k.chars().next()?;
+                let c = qwerty(k.chars().next()?, shift).to_ascii_lowercase();
                 if !c.is_alphabetic() {
                     shift = false;
                 }
@@ -344,7 +391,17 @@ impl Keymap {
 
     pub fn action_for(&self, ev: &KeyEvent) -> Option<Action> {
         let k = KeySpec::from_event(ev);
-        self.map.iter().find(|(_, s)| **s == k).map(|(a, _)| *a)
+        if let Some((&action, _)) = self.map.iter().find(|(_, s)| **s == k) {
+            return Some(action);
+        }
+        // На русской раскладке клавиша /? даёт точку и запятую. Терминал
+        // может не передать Shift. Явные назначения на эти знаки приоритетнее.
+        let action = match ev.code {
+            KeyCode::Char('.') => Action::Search,
+            KeyCode::Char(',') => Action::Help,
+            _ => return None,
+        };
+        (!k.ctrl && !k.alt && Some(self.spec(action)) == KeySpec::parse(action.default_spec())).then_some(action)
     }
 
     /// Только отличия от стандартных — для settings.toml.
@@ -372,6 +429,81 @@ mod tests {
         for a in ACTIONS {
             assert_eq!(km.conflict(*a, &km.spec(*a)), None, "{a:?}");
         }
+    }
+
+    #[test]
+    fn russian_keys_match_qwerty_and_modifiers() {
+        let (km, _) = Keymap::from_settings(&BTreeMap::new());
+        for (ru, en) in [
+            ("ё", "`"),
+            ("йцукенгшщзхъ", "qwertyuiop[]"),
+            ("фывапролджэ", "asdfghjkl;'"),
+            ("ячсмитьбю", "zxcvbnm,."),
+            ("ЁХЪЖЭБЮ", "~{}:\"<>"),
+        ] {
+            for (r, e) in ru.chars().zip(en.chars()) {
+                for mods in [KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                    let rkey = ev(KeyCode::Char(r), mods);
+                    let ekey = ev(KeyCode::Char(e), mods);
+                    assert_eq!(KeySpec::from_event(&rkey), KeySpec::from_event(&ekey), "{r} / {e}");
+                }
+            }
+        }
+        for action in ACTIONS {
+            let spec = km.spec(*action);
+            if let KeyCode::Char(c) = spec.code
+                && c.is_ascii_alphabetic()
+            {
+                let i = "qwertyuiopasdfghjklzxcvbnm".find(c).unwrap();
+                let ru = "йцукенгшщзфывапролдячсмить".chars().nth(i).unwrap();
+                let mods = if spec.shift {
+                    KeyModifiers::SHIFT
+                } else {
+                    KeyModifiers::NONE
+                };
+                assert_eq!(km.action_for(&ev(KeyCode::Char(ru), mods)), Some(*action));
+            }
+        }
+        assert_eq!(
+            km.action_for(&ev(KeyCode::Char('А'), KeyModifiers::NONE)),
+            Some(Action::FlacSearch)
+        );
+        assert_eq!(
+            km.action_for(&ev(KeyCode::Char('С'), KeyModifiers::SHIFT)),
+            Some(Action::ClearQueue)
+        );
+        assert_eq!(km.action_for(&ev(KeyCode::Char('ю'), KeyModifiers::NONE)), None);
+        assert_eq!(
+            km.action_for(&ev(KeyCode::Char('.'), KeyModifiers::NONE)),
+            Some(Action::Search)
+        );
+        assert_eq!(
+            km.action_for(&ev(KeyCode::Char(','), KeyModifiers::SHIFT)),
+            Some(Action::Help)
+        );
+    }
+
+    #[test]
+    fn russian_bindings_share_conflicts_and_persist_as_qwerty() {
+        let (mut km, _) = Keymap::from_settings(&BTreeMap::new());
+        assert_eq!(km.bind(Action::Next, "з"), Err(BindError::Conflict(Action::Prev)));
+        assert_eq!(km.bind(Action::Next, "ctrl+с"), Err(BindError::Reserved));
+        km.bind(Action::Next, "alt+shift+о").unwrap();
+        let mods = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        for c in ['j', 'о', 'О'] {
+            assert_eq!(km.action_for(&ev(KeyCode::Char(c), mods)), Some(Action::Next));
+        }
+        assert_eq!(km.to_settings()["next"], "alt+shift+j");
+        km.bind(Action::Next, ".").unwrap();
+        for c in ['.', 'ю'] {
+            assert_eq!(
+                km.action_for(&ev(KeyCode::Char(c), KeyModifiers::NONE)),
+                Some(Action::Next)
+            );
+        }
+        km.bind(Action::Next, "j").unwrap();
+        km.bind(Action::Search, "u").unwrap();
+        assert_eq!(km.action_for(&ev(KeyCode::Char('.'), KeyModifiers::NONE)), None);
     }
 
     #[test]

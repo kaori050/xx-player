@@ -394,19 +394,18 @@ pub fn store_link(store: &Store, q: &Query, country: &str) -> SearchResult {
         store.source,
         ResultKind::ExternalSearch,
         Entry::Store,
-        store.source.label(),
+        store.source.label(crate::i18n::Lang::En),
         "",
     );
     x.availability = Availability::External;
     match (store.search)(country) {
         Some(t) => {
             x.url = Some(t.replace("{q}", &url_encode(&q.text)));
-            x.detail = format!("поиск «{}»", q.text);
+            x.detail = format!("«{}»", q.text);
         }
         None => {
             x.url = Some(store.catalog.to_string());
             x.copy_query = true;
-            x.detail = "каталог; запрос копируется по команде".into();
         }
     }
     x

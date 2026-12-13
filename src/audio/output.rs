@@ -15,8 +15,20 @@ pub struct DeviceEntry {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Access {
+    #[default]
+    Other,
+    Shared,
+    #[cfg(windows)]
+    Exclusive,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OutputInfo {
+    pub access: Access,
+    /// Число значащих битов устройства, только для проверенного целочисленного выхода.
+    pub exact_bits: Option<u32>,
     pub device_name: String,
     pub sample_rate: u32,
     pub sample_format: String,
@@ -105,6 +117,9 @@ impl Drop for NullStream {
 }
 
 pub enum Sink {
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    Exclusive(super::exclusive::Stream),
     #[allow(dead_code)]
     Cpal(cpal::Stream),
     #[allow(dead_code)]
@@ -187,12 +202,18 @@ fn format_rank(f: SampleFormat) -> i32 {
 }
 
 /// Предпочитаем родную частоту трека; иначе — конфигурация устройства по умолчанию.
-/// Возвращает конфигурацию и признак «частота совпала с исходником».
+/// Возвращает конфигурацию и признак, что выход поддерживает только одну частоту.
 pub fn choose_config(device: &Device, want_rate: u32, want_channels: usize) -> Result<(SupportedStreamConfig, bool)> {
     let ranges: Vec<_> = device
         .supported_output_configs()
         .map_err(|e| anyhow!("устройство не отдаёт форматы: {e}"))?
         .collect();
+    let fixed_rate = ranges.first().is_some_and(|first| {
+        let rate = first.min_sample_rate();
+        ranges
+            .iter()
+            .all(|r| r.min_sample_rate() == rate && r.max_sample_rate() == rate)
+    });
     let mut best: Option<(i32, SupportedStreamConfig)> = None;
     for r in ranges {
         if r.min_sample_rate() <= want_rate && want_rate <= r.max_sample_rate() {
@@ -216,13 +237,12 @@ pub fn choose_config(device: &Device, want_rate: u32, want_channels: usize) -> R
         }
     }
     if let Some((_, cfg)) = best {
-        return Ok((cfg, true));
+        return Ok((cfg, fixed_rate));
     }
     let def = device
         .default_output_config()
         .map_err(|e| anyhow!("нет конфигурации по умолчанию: {e}"))?;
-    let native = def.sample_rate() == want_rate;
-    Ok((def, native))
+    Ok((def, fixed_rate))
 }
 
 pub fn build_stream(

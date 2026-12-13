@@ -10,7 +10,7 @@ use crate::config::{
     ColorScheme, ImageMode, LayoutStyle, LibraryFilter, OutputMode, ReplayGainMode, StartupMode, VinylMotion,
 };
 use crate::i18n::Lang;
-use crate::ui::hotkeys::{ACTIONS, Action, BindError, KeySpec};
+use crate::ui::hotkeys::{ACTIONS, Action, BindError, KeySpec, command_key};
 use crate::ui::input::InputResult;
 
 pub const SEEK_STEP: f64 = 5.0;
@@ -64,11 +64,16 @@ pub enum SettingItem {
     // Звук
     Volume,
     Device,
+    #[cfg(windows)]
+    WasapiExclusive,
+    #[cfg(windows)]
+    BitPerfect,
     Mode,
     ReplayGain,
     Limiter,
     AutoPreamp,
     EqScreen,
+    Sleep,
     // Внешний вид
     Color,
     Layout,
@@ -118,11 +123,16 @@ pub const SECTIONS: &[(Section, &[SettingItem])] = &[
         &[
             SettingItem::Volume,
             SettingItem::Device,
+            #[cfg(windows)]
+            SettingItem::WasapiExclusive,
+            #[cfg(windows)]
+            SettingItem::BitPerfect,
             SettingItem::Mode,
             SettingItem::ReplayGain,
             SettingItem::Limiter,
             SettingItem::AutoPreamp,
             SettingItem::EqScreen,
+            SettingItem::Sleep,
         ],
     ),
     (
@@ -210,14 +220,18 @@ pub const COUNTRIES: &[&str] = &[
 ];
 
 fn is_char(k: &KeyEvent, c: char) -> bool {
-    matches!(k.code, KeyCode::Char(x) if x.to_lowercase().eq(c.to_lowercase()))
+    command_key(*k).code == KeyCode::Char(c)
 }
 
 pub fn handle_key(app: &mut App, k: KeyEvent) {
     if k.kind == KeyEventKind::Release {
         return;
     }
-    if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c')) {
+    app.mouse.cancel();
+    app.mouse.clear();
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let k = if ctrl { command_key(k) } else { k };
+    if ctrl && matches!(k.code, KeyCode::Char('c')) && app.hotkey_capture.is_none() {
         app.quit = true;
         return;
     }
@@ -252,11 +266,40 @@ pub fn handle_key(app: &mut App, k: KeyEvent) {
         Screen::AddRoot { first_run } => handle_add_root(app, k, first_run),
         Screen::Browse => handle_browse(app, k),
         Screen::Main => handle_main(app, k),
+        Screen::Lyrics | Screen::Diagnostics => {
+            let action = app.keymap.action_for(&k);
+            let toggle = if app.screen == Screen::Diagnostics {
+                Action::Diagnostics
+            } else {
+                Action::Lyrics
+            };
+            if matches!(k.code, KeyCode::Esc | KeyCode::Backspace) || action == Some(toggle) {
+                app.leave_overlay_screen();
+            } else if let Some(a) = action
+                && !handle_transport(app, a)
+            {
+                match a {
+                    Action::Favorite
+                    | Action::Sleep
+                    | Action::Quit
+                    | Action::CycleColor
+                    | Action::Repeat
+                    | Action::Shuffle => {
+                        handle_global(app, a);
+                    }
+                    _ => {}
+                }
+            }
+        }
         Screen::Roots => handle_roots(app, k),
         Screen::Settings => handle_settings(app, k),
         Screen::Eq => handle_eq(app, k),
         Screen::Help => {
-            if matches!(k.code, KeyCode::Esc | KeyCode::Enter) || is_char(&k, '?') || is_char(&k, 'q') {
+            if matches!(k.code, KeyCode::Esc | KeyCode::Enter)
+                || is_char(&k, '?')
+                || is_char(&k, 'q')
+                || app.keymap.action_for(&k) == Some(Action::Help)
+            {
                 app.leave_overlay_screen();
             }
         }
@@ -295,11 +338,26 @@ fn handle_global(app: &mut App, act: Action) -> bool {
         Action::Settings => app.open_screen(Screen::Settings),
         Action::Eq => app.open_screen(Screen::Eq),
         Action::Help => app.open_screen(Screen::Help),
-        Action::Repeat => app.repeat = app.repeat.next(),
-        Action::Shuffle => app.shuffle = !app.shuffle,
+        Action::Repeat => {
+            app.repeat = app.repeat.next();
+            app.plan_next();
+            app.session_dirty = true;
+        }
+        Action::Shuffle => {
+            app.shuffle = !app.shuffle;
+            app.plan_next();
+            app.session_dirty = true;
+        }
         Action::FlacSearch => app.open_flac_search(),
+        Action::Favorite => app.toggle_favorite(),
+        Action::Lyrics => app.open_lyrics(),
+        Action::Diagnostics => app.open_screen(Screen::Diagnostics),
+        Action::Sleep => app.open_prompt(PromptKind::Sleep, ""),
         Action::More => app.more_menu = Some(0),
-        Action::CycleColor => app.cycle_color(),
+        Action::CycleColor => {
+            change_setting(app, SettingItem::Color, 1, false);
+            app.save_settings();
+        }
         Action::CycleLayout => app.cycle_layout(),
         _ => return false,
     }
@@ -363,7 +421,9 @@ fn handle_main(app: &mut App, k: KeyEvent) {
             }
             Action::ClearQueue => {
                 app.queue.clear();
+                app.session_dirty = true;
                 app.current = None;
+                app.plan_next();
                 app.engine.send(Command::Stop);
                 app.bump();
                 return;
@@ -395,20 +455,23 @@ fn handle_main(app: &mut App, k: KeyEvent) {
         }
         KeyCode::Left | KeyCode::Backspace | KeyCode::Esc if !shift => app.pop_nav(),
         KeyCode::Tab => {
-            app.narrow_tab = match app.narrow_tab {
+            let tab = match app.narrow_tab {
                 NarrowTab::Library => NarrowTab::Info,
                 NarrowTab::Info => NarrowTab::Queue,
                 NarrowTab::Queue => NarrowTab::Library,
             };
-            if app.narrow_tab == NarrowTab::Queue {
-                if app.level().nav != Nav::Queue {
-                    app.push_nav(Nav::Queue);
-                }
-            } else if app.narrow_tab == NarrowTab::Library && app.level().nav == Nav::Queue {
-                app.pop_nav();
-            }
+            select_tab(app, tab);
         }
         _ => {}
+    }
+}
+
+pub(super) fn select_tab(app: &mut App, tab: NarrowTab) {
+    app.narrow_tab = tab;
+    if tab == NarrowTab::Queue && app.level().nav != Nav::Queue {
+        app.push_nav(Nav::Queue);
+    } else if tab == NarrowTab::Library && app.level().nav == Nav::Queue {
+        app.pop_nav();
     }
 }
 
@@ -430,21 +493,29 @@ fn handle_mini(app: &mut App, k: KeyEvent) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoreItem {
     FlacSearch,
+    Favorite,
+    Lyrics,
+    Sleep,
     CoverChoose,
     CoverFile,
     CoverPlaceholder,
     ImportFile,
     RescanImport,
+    Diagnostics,
     Settings,
 }
 
 pub const MORE_ITEMS: &[MoreItem] = &[
     MoreItem::FlacSearch,
+    MoreItem::Favorite,
+    MoreItem::Lyrics,
+    MoreItem::Sleep,
     MoreItem::CoverChoose,
     MoreItem::CoverFile,
     MoreItem::CoverPlaceholder,
     MoreItem::ImportFile,
     MoreItem::RescanImport,
+    MoreItem::Diagnostics,
     MoreItem::Settings,
 ];
 
@@ -470,6 +541,9 @@ fn handle_more(app: &mut App, k: KeyEvent) {
 pub fn run_more(app: &mut App, item: MoreItem) {
     match item {
         MoreItem::FlacSearch => app.open_flac_search(),
+        MoreItem::Favorite => app.toggle_favorite(),
+        MoreItem::Lyrics => app.open_lyrics(),
+        MoreItem::Sleep => app.open_prompt(PromptKind::Sleep, ""),
         MoreItem::CoverChoose => app.open_cover_picker(),
         MoreItem::CoverFile => app.open_prompt(PromptKind::CoverFile, ""),
         MoreItem::CoverPlaceholder => app.choose_cover_placeholder(),
@@ -480,6 +554,7 @@ pub fn run_more(app: &mut App, item: MoreItem) {
             app.open_prompt(PromptKind::ImportFile, &def);
         }
         MoreItem::RescanImport => app.rescan_import_dir(),
+        MoreItem::Diagnostics => app.open_screen(Screen::Diagnostics),
         MoreItem::Settings => app.open_screen(Screen::Settings),
     }
 }
@@ -769,10 +844,29 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
     let s = &mut app.settings;
     match item {
         SettingItem::Language => {
-            let l = if s.language == Lang::Ru { Lang::En } else { Lang::Ru };
+            let l = cycle(Lang::ALL, s.language, d);
             app.set_language(l);
         }
         SettingItem::Volume => app.change_volume(0.05 * d as f32),
+        SettingItem::Sleep => {
+            if enter {
+                app.open_prompt(PromptKind::Sleep, "");
+            }
+        }
+        #[cfg(windows)]
+        SettingItem::BitPerfect => {
+            if !enter {
+                app.notify(app.t("note_bit_perfect"));
+                return;
+            }
+            s.bit_perfect = !s.bit_perfect;
+            app.engine.send(Command::SetBitPerfect(s.bit_perfect));
+            if s.bit_perfect {
+                app.notify(app.t("bit_perfect_volume"));
+            }
+        }
+        #[cfg(windows)]
+        SettingItem::WasapiExclusive | SettingItem::Mode if s.bit_perfect => app.notify(app.t("bit_perfect_lock")),
         SettingItem::Device => {
             let n = app.devices.len() + 1;
             if enter {
@@ -781,6 +875,11 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
             } else {
                 app.device_sel = (app.device_sel as i32 + d).rem_euclid(n as i32) as usize;
             }
+        }
+        #[cfg(windows)]
+        SettingItem::WasapiExclusive => {
+            s.wasapi_exclusive = !s.wasapi_exclusive;
+            app.engine.send(Command::SetExclusive(s.wasapi_exclusive));
         }
         SettingItem::Mode => {
             s.output_mode = if s.output_mode == OutputMode::Dsp {
@@ -834,11 +933,7 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
             }
         }
         SettingItem::Color => {
-            s.appearance.color = cycle(
-                &[ColorScheme::Cyan, ColorScheme::Green, ColorScheme::Black],
-                s.appearance.color,
-                d,
-            );
+            s.appearance.color = cycle(ColorScheme::ALL, s.appearance.color, d);
             app.needs_clear = true;
         }
         SettingItem::Layout => {
@@ -874,7 +969,7 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
             app.needs_clear = true;
         }
         SettingItem::Bands => s.visual.bands = (s.visual.bands as i32 + 4 * d).clamp(8, 64) as usize,
-        SettingItem::Fps => s.visual.fps = (s.visual.fps as i32 + 5 * d).clamp(5, 60) as u32,
+        SettingItem::Fps => s.visual.fps = cycle(&[0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60], s.visual.fps, d),
         SettingItem::ReduceMotion => {
             s.visual.reduce_motion = !s.visual.reduce_motion;
             app.needs_clear = true;
@@ -1022,7 +1117,7 @@ fn handle_eq(app: &mut App, k: KeyEvent) {
     }
     let shift = k.modifiers.contains(KeyModifiers::SHIFT);
     let b = app.eq_sel;
-    match k.code {
+    match command_key(k).code {
         KeyCode::Esc => {
             app.save_settings();
             app.leave_overlay_screen();
@@ -1063,6 +1158,7 @@ fn handle_eq(app: &mut App, k: KeyEvent) {
         }
         _ if is_char(&k, 'w') => app.open_prompt(PromptKind::SavePreset, ""),
         _ if is_char(&k, 'x') => app.delete_user_preset(),
+        _ if is_char(&k, 'm') && app.settings.bit_perfect => app.notify(app.t("bit_perfect_lock")),
         _ if is_char(&k, 'm') => {
             app.settings.output_mode = if app.settings.output_mode == OutputMode::Dsp {
                 OutputMode::Direct
