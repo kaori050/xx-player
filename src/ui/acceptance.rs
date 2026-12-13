@@ -21,7 +21,7 @@ use crate::search::{Entry, ResultKind, SearchResult, Source};
 use crate::testgen;
 use crate::ui::{art, flac, keys};
 
-fn wait_for(app: &mut App, what: &str, secs: u64, mut ok: impl FnMut(&App) -> bool) {
+pub(super) fn wait_for(app: &mut App, what: &str, secs: u64, mut ok: impl FnMut(&App) -> bool) {
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(secs) {
         app.tick();

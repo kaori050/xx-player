@@ -63,6 +63,20 @@ If the saved track is still available, the player loads it **paused** at the sav
 Use the wheel to move through a list. In Settings, click `‹` or `›` to change a value.
 You can also click a tab, select an EQ band, or click the library header to go back one level.
 
+### Mouse playback controls
+
+The main screen, Lyrics, and mini mode share the same playback controls.
+
+| Control | Mouse action |
+| --- | --- |
+| `[\|◁]` / `[▷\|]` | Go back or skip to the next track. After three seconds, Back restarts the current track. Click again near the start to go to the previous track. |
+| `[▷]` / `[Ⅱ]` | Start the queue, resume, or pause. |
+| Progress bar | Click to seek. Drag to preview a time and release to jump there. Seeking works while paused. |
+| Volume | Click or drag the slider. Click `[−]` or `[+]`, or scroll over the volume controls, to adjust by five percentage points. |
+
+Narrow windows keep the volume buttons and hide the slider. Direct and Bit-perfect modes
+show the output mode in place of volume controls. Use your hardware volume control in those modes.
+
 ### Browse and play
 
 These shortcuts apply on the main screen. Inside a text field, letters go into the field.

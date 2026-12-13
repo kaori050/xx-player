@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::app::{App, Nav, PromptKind, Screen};
 use crate::config::Paths;
@@ -40,13 +40,16 @@ pub(super) fn key(app: &mut App, code: KeyCode) {
 }
 
 fn click(app: &mut App, x: u16, y: u16) -> bool {
-    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    pointer(app, x, y, MouseEventKind::Down(MouseButton::Left))
+}
+
+fn pointer(app: &mut App, x: u16, y: u16, kind: MouseEventKind) -> bool {
     super::mouse::handle(
         app,
         MouseEvent {
             column: x,
             row: y,
-            kind: MouseEventKind::Down(MouseButton::Left),
+            kind,
             modifiers: KeyModifiers::NONE,
         },
     )
@@ -62,8 +65,110 @@ fn position(frame: &str, text: &str) -> (u16, u16) {
 }
 
 #[test]
+fn mouse_controls_playback_and_seeks_while_paused() {
+    use super::acceptance::wait_for;
+    use crate::audio::PlayState;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+    for name in ["1.wav", "2.wav"] {
+        let path = dir.path().join(name);
+        testgen::write_wav_sine(&path, 44100, 16, 2, 12.0, 440.0).unwrap();
+        app.queue.push(path);
+    }
+    let frame = render(&mut app, 103, 25);
+    let (x, y) = position(&frame, "[▷]");
+    assert!(!click(&mut app, 51, y + 1));
+    assert!(click(&mut app, x + 1, y));
+    wait_for(&mut app, "play", 4, |a| a.status.state == PlayState::Playing);
+    let frame = render(&mut app, 103, 25);
+    let (x, y) = position(&frame, "[▷|]");
+    assert!(click(&mut app, x + 1, y));
+    wait_for(&mut app, "next", 4, |a| a.status.path.as_ref() == a.queue.get(1));
+    let frame = render(&mut app, 103, 25);
+    let (x, y) = position(&frame, "[|◁]");
+    assert!(click(&mut app, x + 1, y));
+    wait_for(&mut app, "previous", 4, |a| a.status.path.as_ref() == a.queue.first());
+    let frame = render(&mut app, 103, 25);
+    let (x, y) = position(&frame, "[Ⅱ]");
+    assert!(click(&mut app, x + 1, y));
+    wait_for(&mut app, "pause", 4, |a| a.status.state == PlayState::Paused);
+    let bar = y + 1;
+    render(&mut app, 103, 25);
+    assert!(click(&mut app, 51, bar));
+    wait_for(&mut app, "seek", 4, |a| (a.engine.position() - 6.0).abs() < 0.1);
+    render(&mut app, 103, 25);
+    assert!(pointer(&mut app, 76, bar, MouseEventKind::Drag(MouseButton::Left)));
+    let frame = render(&mut app, 103, 25);
+    assert!(frame.contains("00:09 / 00:12"), "{frame}");
+    assert!((app.engine.position() - 6.0).abs() < 0.1);
+    assert!(pointer(&mut app, 76, bar, MouseEventKind::Up(MouseButton::Left)));
+    wait_for(&mut app, "drag", 4, |a| (a.engine.position() - 9.0).abs() < 0.1);
+    assert_eq!(app.status.state, PlayState::Paused);
+    key(&mut app, KeyCode::Char('v'));
+    let frame = render(&mut app, 30, 8);
+    let (_, y) = position(&frame, "00:12");
+    assert!(click(&mut app, 1, y));
+    wait_for(&mut app, "rewind", 4, |a| a.engine.position() < 0.1);
+    let (x, y) = position(&frame, "[▷]");
+    assert!(click(&mut app, x, y));
+    wait_for(&mut app, "resume", 4, |a| a.status.state == PlayState::Playing);
+}
+
+#[test]
+fn mouse_volume_buttons_slider_wheel_and_overlays() {
+    use crate::config::OutputMode;
+    use crate::i18n::Lang;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+    for &lang in Lang::ALL {
+        app.set_language(lang);
+        let frame = render(&mut app, 110, 24);
+        let (minus, y) = position(&frame, "[−]");
+        let (plus, _) = position(&frame, "[+]");
+        assert!(click(&mut app, minus + 3, y));
+        assert_eq!(app.settings.volume, 0.0);
+        render(&mut app, 110, 24);
+        assert!(pointer(&mut app, plus - 1, y, MouseEventKind::Drag(MouseButton::Left)));
+        assert_eq!(app.settings.volume, 1.0);
+        assert!(pointer(&mut app, minus + 13, y, MouseEventKind::Up(MouseButton::Left)));
+        assert_eq!(app.shared.volume.load(), 0.5);
+        assert!(pointer(&mut app, plus + 5, y, MouseEventKind::ScrollUp));
+        assert_eq!(app.settings.volume, 0.55);
+        assert!(pointer(&mut app, minus + 5, y, MouseEventKind::ScrollDown));
+        assert_eq!(app.settings.volume, 0.5);
+    }
+    for (screen, w, h) in [(Screen::Main, 60, 24), (Screen::Lyrics, 110, 24), (Screen::Mini, 30, 8)] {
+        app.screen = screen;
+        let frame = render(&mut app, w, h);
+        let (x, y) = position(&frame, "[+]");
+        assert!(click(&mut app, x + 1, y));
+        assert_eq!(app.settings.volume, 0.55);
+        let (x, y) = position(&frame, "[−]");
+        assert!(click(&mut app, x + 1, y));
+        assert_eq!(app.settings.volume, 0.5);
+    }
+    app.screen = Screen::Main;
+    let frame = render(&mut app, 110, 24);
+    let (x, y) = position(&frame, "[+]");
+    key(&mut app, KeyCode::Char('m'));
+    render(&mut app, 110, 24);
+    assert!(!click(&mut app, x, y));
+    key(&mut app, KeyCode::Esc);
+    for (mode, exact) in [(OutputMode::Direct, false), (OutputMode::Dsp, true)] {
+        app.settings.output_mode = mode;
+        app.settings.bit_perfect = exact;
+        let frame = render(&mut app, 110, 24);
+        assert!(!frame.contains("[+]"));
+        assert!(!click(&mut app, x, y));
+        assert!(!pointer(&mut app, x, y, MouseEventKind::ScrollDown));
+        assert_eq!(app.settings.volume, 0.5);
+    }
+}
+
+#[test]
 fn mouse_selects_then_activates_and_keeps_scrolled_rows_still() {
-    use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
     let dir = tempfile::tempdir().unwrap();
     let mut app = library_app(dir.path());
     app.set_language(crate::i18n::Lang::Ru);
@@ -103,7 +208,6 @@ fn mouse_selects_then_activates_and_keeps_scrolled_rows_still() {
 
 #[test]
 fn mouse_settings_arrows_and_noninteractive_headers() {
-    use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(paths(dir.path()), false, false).unwrap();
     app.set_language(crate::i18n::Lang::Ru);

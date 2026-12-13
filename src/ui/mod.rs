@@ -77,11 +77,11 @@ impl MouseCapture {
         use ratatui::crossterm::execute;
         #[cfg(windows)]
         execute!(std::io::stdout(), event::EnableMouseCapture)?;
-        // В ANSI-терминалах нужны только нажатия и колесо, без потока событий движения.
+        // 1002 reports drags while a button is held, without idle mouse movement.
         #[cfg(not(windows))]
         execute!(
             std::io::stdout(),
-            ratatui::crossterm::style::Print("\x1b[?1000h\x1b[?1006h")
+            ratatui::crossterm::style::Print("\x1b[?1002h\x1b[?1006h")
         )?;
         Ok(Self)
     }
@@ -132,8 +132,10 @@ pub fn run(app: &mut App) -> Result<()> {
                         }
                         Event::Mouse(m) if mouse::handle(app, m) => {
                             input = true;
-                            // Следующий клик должен получить карту уже нового экрана.
-                            break;
+                            // Batch motion events, but refresh hit areas before the next click.
+                            if !matches!(m.kind, event::MouseEventKind::Drag(_)) {
+                                break;
+                            }
                         }
                         Event::Resize(_, _) => {
                             app.mouse.cancel();

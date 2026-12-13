@@ -741,12 +741,160 @@ pub fn output_line(app: &App) -> String {
     }
 }
 
+// Produce hit areas from the same terminal columns that are actually drawn.
+fn control(f: &mut Frame, row: &mut Rect, text: &str, style: Style) -> Rect {
+    let width = row.width.min(text.width() as u16);
+    let area = Rect::new(row.x, row.y, width, row.height);
+    if !area.is_empty() {
+        f.buffer_mut().set_stringn(area.x, area.y, text, width as usize, style);
+    }
+    row.x += width;
+    row.width -= width;
+    area
+}
+
+fn draw_controls(f: &mut Frame, app: &mut App, mut row: Rect, title: Option<&str>) {
+    if row.is_empty() {
+        return;
+    }
+    let t = th();
+    let accent = Style::default().fg(t.accent);
+    let button = accent.bg(t.panel).bold();
+    let toggle = if app.status.state == PlayState::Playing {
+        "[Ⅱ]"
+    } else {
+        "[▷]"
+    };
+    for (text, target) in [
+        ("[|◁]", Target::Previous),
+        (toggle, Target::PlayPause),
+        ("[▷|]", Target::Next),
+    ] {
+        if row.width < text.width() as u16 {
+            return;
+        }
+        let style = if target == Target::PlayPause { t.badge() } else { button };
+        app.mouse.add(control(f, &mut row, text, style), target);
+        control(f, &mut row, " ", t.base());
+    }
+
+    // Keep the buttons and percentage visible when a narrow window cannot fit a slider.
+    let volume = super::mouse::volume_enabled(app);
+    let compact = row.width < 10;
+    let label = if row.width >= 33 {
+        format!("{} ", app.t("vol"))
+    } else {
+        String::new()
+    };
+    let (minus, plus) = if compact { ("−", "+") } else { ("[−]", "[+]") };
+    let slider = match row.width {
+        60.. => 21,
+        42.. => 11,
+        33.. if title.is_none() => 11,
+        _ => 0,
+    };
+    let mode = if app.settings.bit_perfect {
+        "Bit-perfect"
+    } else if app.settings.output_mode == OutputMode::Direct {
+        "Direct"
+    } else if app.settings.eq.enabled {
+        "DSP EQ"
+    } else {
+        "DSP"
+    };
+    let vol_width = if volume {
+        label.width() + minus.width() + slider + plus.width() + 4
+    } else {
+        mode.width()
+    };
+    let mut rest = row;
+    let width = row.width.saturating_sub(vol_width as u16);
+    row.x += width;
+    row.width -= width;
+    rest.width = width.saturating_sub(1);
+    if volume {
+        let label = control(f, &mut row, &label, accent);
+        app.mouse.add(label, Target::VolumeLabel);
+        app.mouse
+            .add(control(f, &mut row, minus, button), Target::VolumeStep(-1));
+        if slider > 0 {
+            let index = (app.settings.volume.clamp(0.0, 1.0) * (slider - 1) as f32).round() as usize;
+            let area = Rect::new(row.x, row.y, slider as u16, 1);
+            control(f, &mut row, &"━".repeat(index), accent);
+            control(f, &mut row, "●", Style::default().fg(t.fg).bold());
+            control(f, &mut row, &"─".repeat(slider - 1 - index), Style::default().fg(t.dim));
+            app.mouse.add(area, Target::Volume);
+        }
+        app.mouse.add(control(f, &mut row, plus, button), Target::VolumeStep(1));
+        let percent = format!("{:>3}%", (app.settings.volume * 100.0).round());
+        app.mouse
+            .add(control(f, &mut row, &percent, accent), Target::VolumeLabel);
+    } else {
+        control(f, &mut row, mode, accent);
+    }
+
+    let repeat = match app.repeat {
+        Repeat::Off => "⟳ off",
+        Repeat::All => "⟳ all",
+        Repeat::One => "⟳ one",
+    };
+    let mut badges = format!("{}{repeat}", if app.shuffle { "⇄ shuffle  " } else { "" });
+    if volume {
+        badges.push_str("  ");
+        badges.push_str(mode);
+    }
+    let min_title = if title.is_some() { 14 } else { 0 };
+    if rest.width as usize >= badges.width() + min_title {
+        let mut right = rest;
+        right.x += rest.width - badges.width() as u16;
+        right.width = badges.width() as u16;
+        control(f, &mut right, &badges, accent);
+        rest.width = rest.width.saturating_sub(badges.width() as u16 + 1);
+    }
+    if let Some(title) = title {
+        let text = format!("{} {title}", state_icon(app.status.state));
+        let text = truncate(&text, rest.width as usize);
+        control(f, &mut rest, &text, t.base().bold());
+    }
+}
+
+fn draw_progress(f: &mut Frame, app: &mut App, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let dur = app
+        .status
+        .duration
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or_default();
+    let preview = app.mouse.seek_preview(app.status.path.as_deref());
+    let pos = preview.map_or_else(|| app.engine.position(), |ratio| dur * ratio);
+    let ratio = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+    let clip = app.clip_until.is_some_and(|t| Instant::now() < t);
+    let label = format!(
+        "{} / {}{}",
+        fmt_time(pos),
+        fmt_time(dur),
+        if clip { "  CLIP" } else { "" }
+    );
+    f.render_widget(
+        Gauge::default()
+            .ratio(ratio)
+            .label(truncate(&label, area.width as usize))
+            .gauge_style(
+                Style::default()
+                    .fg(if clip { Color::Red } else { th().accent })
+                    .bg(th().faint),
+            ),
+        area,
+    );
+    if dur > 0.0 && area.width > 1 && app.status.state != PlayState::Stopped {
+        app.mouse.add(area, Target::Seek);
+    }
+}
+
 fn draw_transport(f: &mut Frame, app: &mut App, area: Rect) {
-    let b = block(app.t("transport"));
-    let inner = b.inner(area);
-    f.render_widget(b, area);
-    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)]).split(inner);
-    let st = app.status.clone();
+    let st = &app.status;
     let title = match app.current_track() {
         Some(t) => format!(
             "{} — {}",
@@ -769,66 +917,19 @@ fn draw_transport(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         title
     };
-    let mode = if app.settings.bit_perfect {
-        "Bit-perfect"
-    } else if app.settings.output_mode == OutputMode::Direct {
-        "Direct"
+    // In a narrow panel the title fits better in the top border.
+    let narrow = area.width < 43;
+    let b = if narrow {
+        let header = format!("{} {title}", state_icon(st.state));
+        block(&truncate(&header, area.width.saturating_sub(4) as usize))
     } else {
-        "DSP"
+        block(app.t("transport"))
     };
-    let vol = if app.settings.bit_perfect || app.settings.output_mode == OutputMode::Direct {
-        format!("{} —", app.t("vol"))
-    } else {
-        format!("{} {:>3}%", app.t("vol"), (app.settings.volume * 100.0).round())
-    };
-    let repeat = match app.repeat {
-        Repeat::Off => "⟳ off",
-        Repeat::All => "⟳ all",
-        Repeat::One => "⟳ one",
-    };
-    let right = format!(
-        "{}{}  {}  {}  {}",
-        if app.shuffle { "⇄ shuffle  " } else { "" },
-        repeat,
-        vol,
-        mode,
-        if app.settings.eq.enabled && mode == "DSP" {
-            "EQ"
-        } else {
-            ""
-        }
-    );
-    let lw = (rows[0].width as usize).saturating_sub(right.width() + 3);
-    let left = format!("{} {}", state_icon(st.state), truncate(&title, lw));
-    let pad = (rows[0].width as usize).saturating_sub(left.width() + right.width());
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(left, Style::default().bold()),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(right, Style::default().fg(th().accent)),
-        ])),
-        rows[0],
-    );
-    let pos = app.engine.position();
-    let dur = st.duration.unwrap_or(0.0);
-    let ratio = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
-    let clip = app.clip_until.is_some_and(|t| Instant::now() < t);
-    f.render_widget(
-        Gauge::default()
-            .ratio(ratio)
-            .label(format!(
-                "{} / {}{}",
-                fmt_time(pos),
-                fmt_time(dur),
-                if clip { "  CLIP" } else { "" }
-            ))
-            .gauge_style(
-                Style::default()
-                    .fg(if clip { Color::Red } else { th().accent })
-                    .bg(th().faint),
-            ),
-        rows[1],
-    );
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)]).split(inner);
+    draw_controls(f, app, rows[0], (!narrow).then_some(title.as_str()));
+    draw_progress(f, app, rows[1]);
     let q = format!(
         "{} {}  │  {} {}{}",
         app.t("src"),
@@ -998,11 +1099,10 @@ fn draw_mini(f: &mut Frame, app: &mut App, area: Rect, demo: bool) {
         app.analyzer.bars.clone()
     };
     let peaks = app.analyzer.peaks().to_vec();
-    let (title, time) = if demo {
-        (app.t("demo_title").to_string(), app.t("demo_note").to_string())
+    let title = if demo {
+        app.t("demo_title").to_string()
     } else {
-        let title = app
-            .current_track()
+        app.current_track()
             .map(|t| t.title.clone())
             .or_else(|| {
                 app.status
@@ -1011,26 +1111,28 @@ fn draw_mini(f: &mut Frame, app: &mut App, area: Rect, demo: bool) {
                     .and_then(|p| p.file_stem())
                     .map(|s| s.to_string_lossy().into_owned())
             })
-            .unwrap_or_else(|| app.t("nothing_playing").into());
-        let time = format!(
-            "{} {} / {}",
-            state_icon(app.status.state),
-            fmt_time(app.engine.position()),
-            fmt_time(app.status.duration.unwrap_or(0.0))
-        );
-        let time = if let Some(s) = app.sleep_remaining {
-            format!("◷ {} · {time}", fmt_time(s as f64))
-        } else {
-            time
-        };
-        (title, time)
+            .unwrap_or_else(|| app.t("nothing_playing").into())
     };
     // Текстовый резерв для очень маленького окна.
     if area.width < 24 || area.height < 5 {
+        if !demo && area.width >= 20 && area.height >= 2 {
+            draw_progress(f, app, Rect::new(area.x, area.y, area.width, 1));
+            draw_controls(f, app, Rect::new(area.x, area.y + 1, area.width, 1), Some(&title));
+            return;
+        }
         let line = if demo {
             format!("[{}] {}", app.t("demo_short"), truncate(&title, area.width as usize))
         } else {
-            format!("{} {}", time, title)
+            let timer = app
+                .sleep_remaining
+                .map(|s| format!("◷ {} · ", fmt_time(s as f64)))
+                .unwrap_or_default();
+            format!(
+                "{timer}{} {} / {} {title}",
+                state_icon(app.status.state),
+                fmt_time(app.engine.position()),
+                fmt_time(app.status.duration.unwrap_or(0.0))
+            )
         };
         let lines: Vec<Line> = vec![Line::from(truncate(&line, area.width as usize))];
         f.render_widget(Paragraph::new(lines), area);
@@ -1043,18 +1145,38 @@ fn draw_mini(f: &mut Frame, app: &mut App, area: Rect, demo: bool) {
     };
     let inner = b.inner(area);
     f.render_widget(b, area);
-    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).split(inner);
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(if demo { 0 } else { 1 }),
+    ])
+    .split(inner);
     let w = inner.width as usize;
     let title_style = if demo {
         Style::default().fg(Color::Magenta).bold()
     } else {
         Style::default().bold()
     };
-    f.render_widget(Paragraph::new(Span::styled(truncate(&title, w), title_style)), rows[0]);
-    f.render_widget(
-        Paragraph::new(Span::styled(truncate(&time, w), Style::default().fg(th().dim))),
-        rows[1],
-    );
+    if demo {
+        f.render_widget(Paragraph::new(Span::styled(truncate(&title, w), title_style)), rows[0]);
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                truncate(app.t("demo_note"), w),
+                Style::default().fg(th().dim),
+            )),
+            rows[1],
+        );
+    } else {
+        let timer = app
+            .sleep_remaining
+            .map(|s| format!("◷ {} · ", fmt_time(s as f64)))
+            .unwrap_or_default();
+        let title = format!("{timer}{} {title}", state_icon(app.status.state));
+        f.render_widget(Paragraph::new(Span::styled(truncate(&title, w), title_style)), rows[0]);
+        draw_progress(f, app, rows[1]);
+        draw_controls(f, app, rows[3], None);
+    }
     SpectrumWidget {
         bars: &bars,
         peaks: if demo { None } else { Some(&peaks) },
