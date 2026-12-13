@@ -202,13 +202,40 @@ pub enum VinylMotion {
     Static,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlAlignment {
+    Left,
+    Center,
+    Right,
+}
+
+impl ControlAlignment {
+    pub const ALL: &[Self] = &[Self::Left, Self::Center, Self::Right];
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppearanceSettings {
     pub color: ColorScheme,
     pub layout: LayoutStyle,
+    pub playback_alignment: ControlAlignment,
+    pub volume_alignment: ControlAlignment,
     pub images: ImageMode,
     pub vinyl_motion: VinylMotion,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            color: ColorScheme::default(),
+            layout: LayoutStyle::default(),
+            playback_alignment: ControlAlignment::Left,
+            volume_alignment: ControlAlignment::Right,
+            images: ImageMode::default(),
+            vinyl_motion: VinylMotion::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -459,18 +486,35 @@ impl Settings {
 
 /// Запись через временный файл, чтобы не оставить повреждённый TOML при сбое.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).with_context(|| format!("запись {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("переименование в {}", path.display()))?;
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)
+        .with_context(|| format!("запись {}", path.display()))?;
+    tmp.persist(path)
+        .with_context(|| format!("переименование в {}", path.display()))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_writes_leave_existing_temporary_paths_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.toml");
+        let neighbor = path.with_extension("tmp");
+        fs::write(&neighbor, b"keep").unwrap();
+        write_atomic(&path, b"old").unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&neighbor).unwrap(), b"keep");
+    }
 
     #[test]
     fn settings_roundtrip() {

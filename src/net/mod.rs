@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Result, anyhow, bail};
 
 pub const APP_NAME: &str = "XXPlayer";
+const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
 /// Контакт по умолчанию, если пользователь не указал свой (MusicBrainz просит контакт в User-Agent).
 pub const DEFAULT_CONTACT: &str = "https://musicbrainz.org/doc/XX_Player_local_build";
 
@@ -41,7 +42,10 @@ pub fn parse_https(url: &str) -> Result<(String, String)> {
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| anyhow!("разрешён только HTTPS: {url}"))?;
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"'))
+    {
         bail!("недопустимые символы в адресе");
     }
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -49,10 +53,25 @@ pub fn parse_https(url: &str) -> Result<(String, String)> {
     if authority.contains('@') {
         bail!("адрес с учётными данными запрещён");
     }
-    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let host = match authority.split_once(':') {
+        Some((host, port)) => {
+            anyhow::ensure!(
+                port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0),
+                "недопустимый порт"
+            );
+            host
+        }
+        None => authority,
+    }
+    .to_ascii_lowercase();
     if host.is_empty() {
         bail!("пустой хост");
     }
+    anyhow::ensure!(
+        host.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')),
+        "недопустимый хост"
+    );
     Ok((host, rest[end..].to_string()))
 }
 
@@ -281,14 +300,14 @@ impl Http {
                     .and_then(|m| SystemTime::now().duration_since(m).ok())
                     .is_some_and(|age| age < ttl);
                 if fresh
-                    && let Ok(v) = std::fs::read(&p).map(|b| serde_json::from_slice::<serde_json::Value>(&b))
-                    && let Ok(v) = v
+                    && let Ok(b) = crate::file_io::read_limited(&p, MAX_JSON_BYTES)
+                    && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b)
                 {
                     return Ok(v);
                 }
             }
         }
-        let resp = self.get(url, allow, 4 * 1024 * 1024)?;
+        let resp = self.get(url, allow, MAX_JSON_BYTES)?;
         let v: serde_json::Value =
             serde_json::from_slice(&resp.body).map_err(|e| NetError::Other(format!("неверный JSON: {e}")))?;
         // MusicBrainz сообщает ошибки полем `error` (в т.ч. «server is busy»): не кэшировать.
@@ -333,7 +352,7 @@ thread_local! {
     pub static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Открыть URL системным обработчиком. Без shell: URL передаётся одним аргументом.
+/// Open a validated HTTPS URL with the system's registered handler.
 pub fn open_in_browser(url: &str) -> Result<()> {
     validate_browser_url(url)?;
     #[cfg(test)]
@@ -345,30 +364,50 @@ pub fn open_in_browser(url: &str) -> Result<()> {
     spawn_browser(url)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+fn spawn_browser(url: &str) -> Result<()> {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{PCWSTR, w};
+
+    let url: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: COM is initialized on this thread. Only a successful initialization
+    // is balanced below. The URL buffer is NUL-terminated and lives through the call.
+    let result = unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let result = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        result.0 as isize
+    };
+    anyhow::ensure!(result > 32, "не удалось открыть браузер (ShellExecuteW: {result})");
+    Ok(())
+}
+
+#[cfg(all(not(test), unix))]
 fn spawn_browser(url: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(url);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("rundll32");
-        c.arg("url.dll,FileProtocolHandler").arg(url);
-        c
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-    cmd.stdin(std::process::Stdio::null())
+    let opener = "/usr/bin/open";
+    #[cfg(not(target_os = "macos"))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    cmd.spawn().map_err(|e| anyhow!("не удалось открыть браузер: {e}"))?;
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| anyhow!("не удалось открыть браузер: {e}"))?;
     Ok(())
 }
 
@@ -468,6 +507,9 @@ mod tests {
         assert!(parse_https("http://example.com").is_err());
         assert!(parse_https("https://user:pw@www.qobuz.com/x").is_err());
         assert!(parse_https("https://www.qobuz.com/a b").is_err());
+        assert!(parse_https("https://www.qobuz.com:abc/").is_err());
+        assert!(parse_https(r"https://www.qobuz.com/a\b").is_err());
+        assert!(parse_https("https://www.qobuz.com/a\"b").is_err());
         assert_eq!(
             parse_https("https://WWW.Qobuz.com:443/fr-fr?q=1").unwrap().0,
             "www.qobuz.com"

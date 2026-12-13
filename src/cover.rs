@@ -117,6 +117,7 @@ pub fn decode_limited(bytes: &[u8]) -> Option<RgbaImage> {
 }
 
 pub const RAM_LIMIT: usize = 32 << 20;
+const MAX_LOCAL_COVER_BYTES: u64 = coverart::MAX_BYTES * 2;
 
 #[derive(Default)]
 pub struct CacheStats {
@@ -207,10 +208,13 @@ impl Decoded {
 
     fn file(&mut self, path: &Path) -> Option<Image> {
         let stamp = FileStamp::read(path, false)?;
+        if stamp.size > MAX_LOCAL_COVER_BYTES {
+            return None;
+        }
         if let Some((Some(image), _)) = self.lookup(&stamp) {
             return Some(image);
         }
-        let image = self.decode(&std::fs::read(path).ok()?)?;
+        let image = self.decode(&crate::file_io::read_limited(path, MAX_LOCAL_COVER_BYTES).ok()?)?;
         self.remember(stamp, Some(&image), None);
         Some(image)
     }
@@ -269,9 +273,6 @@ fn from_folder(track: &Path, cache: &mut Decoded) -> Option<Image> {
             }
             let stem = p.file_stem()?;
             let rank = names.iter().position(|name| stem.eq_ignore_ascii_case(name))?;
-            if std::fs::metadata(&p).ok()?.len() > coverart::MAX_BYTES * 2 {
-                return None;
-            }
             Some((rank, p))
         })
         .collect();

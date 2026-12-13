@@ -7,7 +7,8 @@ use crate::app::{App, ItemKind, NarrowTab, Nav, PromptKind, Screen};
 use crate::audio::Command;
 use crate::audio::eq::{BAND_COUNT, GAIN_STEP_DB};
 use crate::config::{
-    ColorScheme, ImageMode, LayoutStyle, LibraryFilter, OutputMode, ReplayGainMode, StartupMode, VinylMotion,
+    ColorScheme, ControlAlignment, ImageMode, LayoutStyle, LibraryFilter, OutputMode, ReplayGainMode, StartupMode,
+    VinylMotion,
 };
 use crate::i18n::Lang;
 use crate::ui::hotkeys::{ACTIONS, Action, BindError, KeySpec, command_key};
@@ -77,6 +78,8 @@ pub enum SettingItem {
     // Внешний вид
     Color,
     Layout,
+    PlaybackAlignment,
+    VolumeAlignment,
     Images,
     VinylMotion,
     Language,
@@ -140,6 +143,8 @@ pub const SECTIONS: &[(Section, &[SettingItem])] = &[
         &[
             SettingItem::Color,
             SettingItem::Layout,
+            SettingItem::PlaybackAlignment,
+            SettingItem::VolumeAlignment,
             SettingItem::Images,
             SettingItem::VinylMotion,
             SettingItem::Language,
@@ -943,6 +948,12 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
                 d,
             );
             app.needs_clear = true;
+        }
+        SettingItem::PlaybackAlignment => {
+            s.appearance.playback_alignment = cycle(ControlAlignment::ALL, s.appearance.playback_alignment, d);
+        }
+        SettingItem::VolumeAlignment => {
+            s.appearance.volume_alignment = cycle(ControlAlignment::ALL, s.appearance.volume_alignment, d);
         }
         SettingItem::Images => {
             s.appearance.images = cycle(

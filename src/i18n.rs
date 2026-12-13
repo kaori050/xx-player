@@ -866,6 +866,23 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         "sec_controls" => &["Controls", "Управление", "控制", "조작", "操作"],
         "set_color" => &["Color", "Цвет", "颜色", "색상", "カラー"],
         "set_layout" => &["Layout", "Оформление", "布局", "레이아웃", "レイアウト"],
+        "set_playback_alignment" => &[
+            "Playback button position",
+            "Положение кнопок",
+            "播放按钮位置",
+            "재생 버튼 위치",
+            "再生ボタンの位置",
+        ],
+        "set_volume_alignment" => &[
+            "Volume position",
+            "Положение громкости",
+            "音量控件位置",
+            "음량 조절 위치",
+            "音量の位置",
+        ],
+        "align_left" => &["Left", "Слева", "左侧", "왼쪽", "左"],
+        "align_center" => &["Center", "По центру", "居中", "가운데", "中央"],
+        "align_right" => &["Right", "Справа", "右侧", "오른쪽", "右"],
         "set_images" => &["Images", "Изображения", "图像", "이미지", "画像"],
         "set_vinyl_motion" => &[
             "Vinyl motion",

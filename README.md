@@ -70,12 +70,17 @@ The main screen, Lyrics, and mini mode share the same playback controls.
 | Control | Mouse action |
 | --- | --- |
 | `[\|◁]` / `[▷\|]` | Go back or skip to the next track. After three seconds, Back restarts the current track. Click again near the start to go to the previous track. |
-| `[▷]` / `[Ⅱ]` | Start the queue, resume, or pause. |
+| `[  ▶  ]` / `[ \|\| ]` | Start the queue, resume, or pause. |
 | Progress bar | Click to seek. Drag to preview a time and release to jump there. Seeking works while paused. |
 | Volume | Click or drag the slider. Click `[−]` or `[+]`, or scroll over the volume controls, to adjust by five percentage points. |
 
 Narrow windows keep the volume buttons and hide the slider. Direct and Bit-perfect modes
 show the output mode in place of volume controls. Use your hardware volume control in those modes.
+
+Under **Settings → Appearance**, **Playback button position** moves all three buttons as a group.
+**Volume position** moves the volume controls independently. Both settings offer Left, Center,
+and Right. If they share a position, the playback buttons sit to the left of the volume controls.
+Use the arrow keys or click the arrows next to either setting.
 
 ### Browse and play
 
@@ -150,7 +155,7 @@ to a different location or use it before adding a music folder.
 
 ### Playlists, favorites, and sleep timer
 
-- **Playlists** support M3U and M3U8 import and M3U8 export. Use **Settings → Library → Import M3U/M3U8** to load a UTF-8 playlist. Relative paths resolve from the playlist folder. Missing files are skipped.
+- **Playlists** support M3U and M3U8 import and M3U8 export. Use **Settings → Library → Import M3U/M3U8** to load a UTF-8 playlist of up to 16 MiB. Relative paths resolve from the playlist folder. Missing files, explicit network paths, and remote URLs are skipped.
 - **Favorites** shows your starred tracks. `H` uses the selected track in the main list or queue. If no track is selected, it uses the current track, as it does in mini mode, Info, Lyrics, and Diagnostics.
 - **Recently played** keeps the last 200 distinct tracks locally. Playing a track again moves it to the top.
 - **Sleep timer** pauses playback after 1–1440 minutes. Enter `0` to cancel. The countdown continues while paused and ends when you quit. The computer stays on.
@@ -271,7 +276,7 @@ Loading a settings file with `config_version` below 4 converts 30 and 60 FPS to 
 
 The player looks for a manual cover choice, embedded artwork, then an image in the track folder.
 Use a JPEG or PNG named `cover`, `folder`, `front`, `album`, or `albumart`.
-You can choose a file or a placeholder from `M`. For online artwork, turn on **Network (online search and covers)**
+You can choose a local cover file up to 16 MiB or a placeholder from `M`. For online artwork, turn on **Network (online search and covers)**
 under **Settings → Online search** and **Download covers online** under **Settings → Covers**.
 XX Player can then look up releases on MusicBrainz and fetch images from the Cover Art Archive.
 

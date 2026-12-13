@@ -5,6 +5,7 @@ mod audio;
 mod catalog;
 mod config;
 mod cover;
+mod file_io;
 mod i18n;
 mod library;
 mod net;

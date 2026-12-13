@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+const MAX_PLAYLIST_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Относительный путь от каталога `base` к `target` (оба абсолютные).
 pub fn relative_path(base: &Path, target: &Path) -> Option<PathBuf> {
     let b: Vec<Component> = base.components().collect();
@@ -57,7 +59,8 @@ pub fn export(m3u_path: &Path, items: &[ExportItem]) -> Result<()> {
 
 /// Импорт: возвращает (существующие файлы, пропущенные строки).
 pub fn import(m3u_path: &Path) -> Result<(Vec<PathBuf>, Vec<String>)> {
-    let bytes = fs::read(m3u_path).with_context(|| format!("чтение {}", m3u_path.display()))?;
+    let bytes = crate::file_io::read_limited(m3u_path, MAX_PLAYLIST_BYTES)
+        .with_context(|| format!("чтение {}", m3u_path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     let text = text.trim_start_matches('\u{feff}');
     let base = m3u_path.parent().unwrap_or(Path::new("."));
@@ -72,10 +75,11 @@ pub fn import(m3u_path: &Path) -> Result<(Vec<PathBuf>, Vec<String>)> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let line = line.strip_prefix("file://").unwrap_or(line);
-        let p = PathBuf::from(line.replace('\\', std::path::MAIN_SEPARATOR_STR));
-        let full = if p.is_absolute() { p } else { base.join(p) };
         let part = segment.take();
+        let Some(full) = playlist_path(base, line) else {
+            missing.push(line.to_string());
+            continue;
+        };
         match (fs::canonicalize(&full), part) {
             (Ok(c), Some(segment)) if c.is_file() && c.extension().is_some_and(|e| e.eq_ignore_ascii_case("flac")) => {
                 ok.push(segment.key(&c))
@@ -87,9 +91,101 @@ pub fn import(m3u_path: &Path) -> Result<(Vec<PathBuf>, Vec<String>)> {
     Ok((ok, missing))
 }
 
+/// Validate paths lexically before any operation that could touch a network share.
+fn playlist_path(base: &Path, line: &str) -> Option<PathBuf> {
+    if line.chars().any(char::is_control) {
+        return None;
+    }
+    let path = line.replace('\\', "/");
+    let local = if let Some(rest) = path.strip_prefix("file://") {
+        if !rest.starts_with('/') {
+            return None; // An authority in a file URI is a host, not a local path.
+        }
+        #[cfg(windows)]
+        {
+            // A local Windows file URI normally has a leading slash before the drive.
+            let bytes = rest.as_bytes();
+            if matches!(bytes, [b'/', letter, b':', b'/', ..] if letter.is_ascii_alphabetic()) {
+                &rest[1..]
+            } else {
+                rest
+            }
+        }
+        #[cfg(not(windows))]
+        rest
+    } else if path.contains("://") {
+        return None;
+    } else {
+        path.as_str()
+    };
+
+    let path = PathBuf::from(local.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if !is_local_path(&path) {
+        return None;
+    }
+    let full = if path.is_absolute() { path } else { base.join(path) };
+    is_local_path(&full).then_some(full)
+}
+
+#[cfg(windows)]
+fn is_local_path(path: &Path) -> bool {
+    use std::path::Prefix;
+    match path.components().next() {
+        Some(Component::Prefix(p)) => {
+            matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) && path.is_absolute()
+        }
+        // Also reject doubled leading separators on incomplete UNC paths.
+        _ => !path.as_os_str().to_string_lossy().starts_with(r"\\"),
+    }
+}
+
+#[cfg(not(windows))]
+fn is_local_path(path: &Path) -> bool {
+    !path.as_os_str().to_string_lossy().starts_with("//")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_only_resolves_local_paths() {
+        let base = Path::new("library");
+        for line in [
+            "//example.invalid/share/song.flac",
+            r"\\example.invalid\share\song.flac",
+            "file://example.invalid/share/song.flac",
+            "https://example.invalid/song.flac",
+        ] {
+            assert!(playlist_path(base, line).is_none(), "{line}");
+        }
+        assert_eq!(playlist_path(base, "../song.flac"), Some(base.join("../song.flac")));
+        #[cfg(windows)]
+        {
+            assert!(playlist_path(base, r"\\?\UNC\example.invalid\share\song.flac").is_none());
+            assert!(playlist_path(base, r"\\.\NamedPipe\example").is_none());
+            assert!(playlist_path(Path::new(r"\\example.invalid\share"), "song.flac").is_none());
+            assert_eq!(
+                playlist_path(base, "file:///C:/music/song.flac"),
+                Some(PathBuf::from(r"C:\music\song.flac"))
+            );
+            assert_eq!(
+                playlist_path(base, r"\\?\C:\music\song.flac"),
+                Some(PathBuf::from(r"\\?\C:\music\song.flac"))
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_playlist_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.m3u8");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_PLAYLIST_BYTES + 1)
+            .unwrap();
+        assert!(format!("{:#}", import(&path).unwrap_err()).contains("file exceeds"));
+    }
 
     #[test]
     fn relative_paths() {

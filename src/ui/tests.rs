@@ -65,6 +65,51 @@ fn position(frame: &str, text: &str) -> (u16, u16) {
 }
 
 #[test]
+fn playback_bar_shows_track_title_only_when_info_does_not() {
+    use super::acceptance::wait_for;
+    use crate::app::NarrowTab;
+    use crate::config::LayoutStyle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library_app(dir.path());
+    let track = app
+        .tracks
+        .iter()
+        .find(|track| track.title == "Ля 440")
+        .unwrap()
+        .path
+        .clone();
+    app.queue.push(track.clone());
+    app.play_index(0);
+    wait_for(&mut app, "track", 4, |app| app.status.path.as_ref() == Some(&track));
+
+    let check_title = |frame: &str, in_playback: bool| {
+        let (_, y) = position(frame, "Playback");
+        let control_row = frame.lines().nth(y as usize + 1).unwrap();
+        assert_eq!(control_row.contains("Ля 440"), in_playback, "{frame}");
+        if !in_playback {
+            assert!(
+                frame
+                    .lines()
+                    .take(y as usize)
+                    .any(|line| line.contains("Ля 440") || line.contains("ЛЯ 440")),
+                "{frame}"
+            );
+        }
+    };
+    for layout in [LayoutStyle::Hifi, LayoutStyle::Vinyl, LayoutStyle::Minimal] {
+        app.settings.appearance.layout = layout;
+        check_title(&render(&mut app, 110, 25), false);
+        app.narrow_tab = NarrowTab::Info;
+        check_title(&render(&mut app, 70, 25), false);
+        app.narrow_tab = NarrowTab::Library;
+        check_title(&render(&mut app, 70, 25), true);
+    }
+    app.screen = Screen::Mini;
+    assert!(render(&mut app, 30, 8).contains("Ля 440"));
+}
+
+#[test]
 fn mouse_controls_playback_and_seeks_while_paused() {
     use super::acceptance::wait_for;
     use crate::audio::PlayState;
@@ -77,10 +122,12 @@ fn mouse_controls_playback_and_seeks_while_paused() {
         app.queue.push(path);
     }
     let frame = render(&mut app, 103, 25);
-    let (x, y) = position(&frame, "[▷]");
+    let (x, y) = position(&frame, "[  ▶  ]");
     assert!(!click(&mut app, 51, y + 1));
     assert!(click(&mut app, x + 1, y));
     wait_for(&mut app, "play", 4, |a| a.status.state == PlayState::Playing);
+    app.settings.appearance.playback_alignment = crate::config::ControlAlignment::Right;
+    app.settings.appearance.volume_alignment = crate::config::ControlAlignment::Center;
     let frame = render(&mut app, 103, 25);
     let (x, y) = position(&frame, "[▷|]");
     assert!(click(&mut app, x + 1, y));
@@ -90,11 +137,13 @@ fn mouse_controls_playback_and_seeks_while_paused() {
     assert!(click(&mut app, x + 1, y));
     wait_for(&mut app, "previous", 4, |a| a.status.path.as_ref() == a.queue.first());
     let frame = render(&mut app, 103, 25);
-    let (x, y) = position(&frame, "[Ⅱ]");
-    assert!(click(&mut app, x + 1, y));
+    let (x, y) = position(&frame, "[ || ]");
+    let next_button = position(&frame, "[▷|]");
+    assert!(click(&mut app, x + 3, y));
     wait_for(&mut app, "pause", 4, |a| a.status.state == PlayState::Paused);
     let bar = y + 1;
-    render(&mut app, 103, 25);
+    let frame = render(&mut app, 103, 25);
+    assert_eq!(position(&frame, "[▷|]"), next_button);
     assert!(click(&mut app, 51, bar));
     wait_for(&mut app, "seek", 4, |a| (a.engine.position() - 6.0).abs() < 0.1);
     render(&mut app, 103, 25);
@@ -110,9 +159,90 @@ fn mouse_controls_playback_and_seeks_while_paused() {
     let (_, y) = position(&frame, "00:12");
     assert!(click(&mut app, 1, y));
     wait_for(&mut app, "rewind", 4, |a| a.engine.position() < 0.1);
-    let (x, y) = position(&frame, "[▷]");
+    let (x, y) = position(&frame, "[  ▶  ]");
     assert!(click(&mut app, x, y));
     wait_for(&mut app, "resume", 4, |a| a.status.state == PlayState::Playing);
+}
+
+#[test]
+fn playback_and_volume_groups_move_independently_and_persist() {
+    use crate::config::{
+        ControlAlignment::{self, Center, Left, Right},
+        Settings,
+    };
+    use keys::SettingItem;
+    let dir = tempfile::tempdir().unwrap();
+    let app_paths = paths(dir.path());
+    app_paths.ensure().unwrap();
+    std::fs::write(
+        app_paths.settings_file(),
+        "[appearance]\ncolor = 'mint'\nplayback_button_order = 'next_play_previous'\nvolume_placement = 'after_first'\n",
+    ).unwrap();
+    let mut app = App::new(app_paths.clone(), false, false).unwrap();
+    assert_eq!(app.settings.appearance.playback_alignment, Left);
+    assert_eq!(app.settings.appearance.volume_alignment, Right);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('s'));
+    let items = keys::settings_items();
+    app.settings_sel = items.iter().position(|i| *i == SettingItem::PlaybackAlignment).unwrap();
+    let frame = render(&mut app, 100, 27);
+    let (_, y) = position(&frame, "Playback button position");
+    assert!(frame.lines().nth(y as usize).unwrap().contains("‹ Left ›"));
+    key(&mut app, KeyCode::Right);
+    assert_eq!(app.settings.appearance.playback_alignment, Center);
+    app.settings_sel = items.iter().position(|i| *i == SettingItem::VolumeAlignment).unwrap();
+    let frame = render(&mut app, 100, 27);
+    let (x, y) = position(&frame, "Right ›");
+    assert!(click(&mut app, x + "Right ".len() as u16, y));
+    assert_eq!(app.settings.appearance.volume_alignment, Left);
+    let (saved, warning) = Settings::load(&app_paths.settings_file());
+    assert!(warning.is_none());
+    assert_eq!(saved.appearance, app.settings.appearance);
+    assert_eq!(saved.appearance.color, crate::config::ColorScheme::Mint);
+    key(&mut app, KeyCode::Esc);
+    let mut app = App::new(app_paths, false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+    let frame = render(&mut app, 110, 27);
+    let (buttons_x, _) = position(&frame, "[|◁]");
+    let (volume_x, y) = position(&frame, "[+]");
+    // Wide windows can honor both anchors exactly.
+    assert_eq!(buttons_x, 1 + (108 - 17) / 2);
+    assert_eq!(position(&frame, "Vol ").0, 1);
+    assert!(click(&mut app, volume_x, y));
+    assert_eq!(app.settings.volume, 0.85);
+
+    for (screen, width, height) in [(Screen::Main, 110, 27), (Screen::Mini, 30, 8), (Screen::Lyrics, 60, 24)] {
+        app.screen = screen;
+        for &playback in ControlAlignment::ALL {
+            app.settings.appearance.playback_alignment = playback;
+            for &volume in ControlAlignment::ALL {
+                app.settings.appearance.volume_alignment = volume;
+                let frame = render(&mut app, width, height);
+                let (prev, row) = position(&frame, "[|◁]");
+                assert_eq!(position(&frame, "[  ▶  ]"), (prev + 5, row), "{frame}");
+                assert_eq!(position(&frame, "[▷|]"), (prev + 13, row), "{frame}");
+                let (volume_start, volume_y) = position(&frame, if width > 30 { "Vol " } else { "[−]" });
+                let (plus, plus_y) = position(&frame, "[+]");
+                assert_eq!((volume_y, plus_y), (row, row));
+                let volume_end = plus + 7;
+                if playback <= volume {
+                    assert!(prev + 17 < volume_start, "{frame}");
+                } else {
+                    assert!(volume_end < prev, "{frame}");
+                }
+                if playback == volume {
+                    let end = width - 1;
+                    let group_width = volume_end - prev;
+                    let expected = match playback {
+                        Left => 1,
+                        Center => 1 + (width - 2 - group_width) / 2,
+                        Right => end - group_width,
+                    };
+                    assert_eq!(prev, expected, "{frame}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

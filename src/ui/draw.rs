@@ -18,7 +18,8 @@ use crate::app::{App, NarrowTab, Screen, fmt_time};
 use crate::audio::PlayState;
 use crate::audio::eq::{self, BAND_COUNT, BAND_HZ, GAIN_MAX_DB};
 use crate::config::{
-    ColorScheme, ImageMode, LayoutStyle, LibraryFilter, OutputMode, ReplayGainMode, StartupMode, VinylMotion,
+    ColorScheme, ControlAlignment, ImageMode, LayoutStyle, LibraryFilter, OutputMode, ReplayGainMode, StartupMode,
+    VinylMotion,
 };
 use crate::session::Repeat;
 use crate::ui::art::{self, Backend};
@@ -135,7 +136,7 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let narrow = area.width < NARROW_WIDTH;
     let rows = Layout::vertical([Constraint::Min(5), Constraint::Length(5), Constraint::Length(1)]).split(area);
-    if narrow {
+    let title_visible = if narrow {
         let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(rows[0]);
         let titles = [app.t("tab_library"), app.t("tab_info"), app.t("tab_queue")];
         app.mouse.tabs(
@@ -161,14 +162,17 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
         );
         match app.narrow_tab {
             NarrowTab::Info => draw_info(f, app, parts[1]),
-            _ => draw_library(f, app, parts[1]),
+            _ => {
+                draw_library(f, app, parts[1]);
+                false
+            }
         }
     } else {
         let cols = Layout::horizontal([Constraint::Percentage(56), Constraint::Percentage(44)]).split(rows[0]);
         draw_library(f, app, cols[0]);
-        draw_info(f, app, cols[1]);
-    }
-    draw_transport(f, app, rows[1]);
+        draw_info(f, app, cols[1])
+    };
+    draw_transport(f, app, rows[1], !title_visible);
     draw_status(f, app, rows[2]);
 }
 
@@ -350,7 +354,8 @@ fn backend(app: &App) -> Backend {
     art::choose_backend(app.settings.appearance.images, app.art.detected())
 }
 
-fn draw_info(f: &mut Frame, app: &mut App, area: Rect) {
+/// Returns whether this panel displayed the current track title.
+fn draw_info(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     match app.settings.appearance.layout {
         LayoutStyle::Vinyl => draw_info_vinyl(f, app, area),
         LayoutStyle::Hifi => draw_info_hifi(f, app, area),
@@ -371,12 +376,12 @@ fn spectrum(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 /// «Винил»: вращающаяся пластинка, под ней сведения о треке.
-fn draw_info_vinyl(f: &mut Frame, app: &mut App, area: Rect) {
+fn draw_info_vinyl(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     let b = block(app.t("layout_vinyl"));
     let inner = b.inner(area);
     f.render_widget(b, area);
     if inner.height < 3 {
-        return;
+        return false;
     }
     let (track, playing) = info_track(app);
     let text_h = 8u16.min(inner.height / 2);
@@ -422,10 +427,11 @@ fn draw_info_vinyl(f: &mut Frame, app: &mut App, area: Rect) {
         ),
     }
     spectrum(f, app, parts[2]);
+    playing && !parts[1].is_empty()
 }
 
 /// «Минимал»: статичная квадратная обложка без декоративной рамки, текст под ней.
-fn draw_info_minimal(f: &mut Frame, app: &mut App, area: Rect) {
+fn draw_info_minimal(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     let (track, playing) = info_track(app);
     let inner = Rect {
         x: area.x + 1,
@@ -460,7 +466,6 @@ fn draw_info_minimal(f: &mut Frame, app: &mut App, area: Rect) {
             ))
             .centered(),
         ];
-        let _ = playing;
         f.render_widget(Paragraph::new(lines), parts[2]);
     } else {
         f.render_widget(
@@ -468,6 +473,7 @@ fn draw_info_minimal(f: &mut Frame, app: &mut App, area: Rect) {
             parts[2],
         );
     }
+    playing && !parts[2].is_empty()
 }
 
 // Сегментные цифры 3×3 (оригинальный рисунок для «Hi-Fi 90-х»).
@@ -544,16 +550,16 @@ fn vu_line(label: &str, peak: f32, width: u16, t: &Theme) -> Line<'static> {
 }
 
 /// «Hi-Fi 90-х»: моноширинный дисплей, сегментный таймер, VU-метры L/R.
-fn draw_info_hifi(f: &mut Frame, app: &mut App, area: Rect) {
+fn draw_info_hifi(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     let t = th();
     let b = block("XX-90 DIGITAL").border_type(BorderType::Double);
     let inner = b.inner(area);
     f.render_widget(b, area);
     if inner.height < 6 || inner.width < 24 {
-        let (track, _) = info_track(app);
+        let (track, playing) = info_track(app);
         let s = track.map(|t| t.title).unwrap_or_default();
         f.render_widget(Paragraph::new(truncate(&s, inner.width as usize)), inner);
-        return;
+        return playing && !inner.is_empty();
     }
     let (track, playing) = info_track(app);
     let show_cover = inner.width >= 56 && inner.height >= 14;
@@ -678,8 +684,8 @@ fn draw_info_hifi(f: &mut Frame, app: &mut App, area: Rect) {
     );
     f.render_widget(Paragraph::new(vu_line("L", app.meter_l, disp.width, &t)), rows[5]);
     f.render_widget(Paragraph::new(vu_line("R", app.meter_r, disp.width, &t)), rows[6]);
-    let _ = playing;
     spectrum(f, app, rows[7]);
+    playing && rows[2].width > 2 && rows[2].height != 0
 }
 
 fn state_icon(s: PlayState) -> &'static str {
@@ -741,53 +747,107 @@ pub fn output_line(app: &App) -> String {
     }
 }
 
-// Produce hit areas from the same terminal columns that are actually drawn.
-fn control(f: &mut Frame, row: &mut Rect, text: &str, style: Style) -> Rect {
-    let width = row.width.min(text.width() as u16);
+fn take_columns(row: &mut Rect, width: u16) -> Rect {
+    let width = row.width.min(width);
     let area = Rect::new(row.x, row.y, width, row.height);
-    if !area.is_empty() {
-        f.buffer_mut().set_stringn(area.x, area.y, text, width as usize, style);
-    }
     row.x += width;
     row.width -= width;
     area
 }
 
-fn draw_controls(f: &mut Frame, app: &mut App, mut row: Rect, title: Option<&str>) {
+// Produce hit areas from the same terminal columns that are actually drawn.
+fn control(f: &mut Frame, row: &mut Rect, text: &str, style: Style) -> Rect {
+    let area = take_columns(row, text.width() as u16);
+    if !area.is_empty() {
+        f.buffer_mut()
+            .set_stringn(area.x, area.y, text, area.width as usize, style);
+    }
+    area
+}
+
+fn align_controls(row: Rect, width: u16, position: ControlAlignment) -> Rect {
+    let space = row.width - width;
+    let offset = match position {
+        ControlAlignment::Left => 0,
+        ControlAlignment::Center => space / 2,
+        ControlAlignment::Right => space,
+    };
+    Rect::new(row.x + offset, row.y, width, row.height)
+}
+
+fn place_controls(
+    row: Rect,
+    playback_width: u16,
+    volume_width: u16,
+    playback: ControlAlignment,
+    volume: ControlAlignment,
+) -> (Rect, Rect) {
+    if volume_width == 0 {
+        return (align_controls(row, playback_width, playback), Rect::default());
+    }
+    if playback == volume {
+        let mut group = align_controls(row, playback_width + 1 + volume_width, playback);
+        let buttons = take_columns(&mut group, playback_width);
+        take_columns(&mut group, 1);
+        return (buttons, group);
+    }
+
+    let buttons = align_controls(row, playback_width, playback);
+    let volume_controls = align_controls(row, volume_width, volume);
+    let playback_first = playback < volume;
+    let (mut first, mut second) = if playback_first {
+        (buttons, volume_controls)
+    } else {
+        (volume_controls, buttons)
+    };
+    // Move a centered group just enough to fit next to an edge-aligned group.
+    first.x = first.x.min(row.right() - first.width - second.width - 1);
+    second.x = second.x.max(first.right() + 1);
+    if playback_first {
+        (first, second)
+    } else {
+        (second, first)
+    }
+}
+
+fn draw_controls(f: &mut Frame, app: &mut App, row: Rect, title: Option<&str>) {
     if row.is_empty() {
         return;
     }
     let t = th();
     let accent = Style::default().fg(t.accent);
-    let button = accent.bg(t.panel).bold();
+    let button_style = accent.bg(t.panel).bold();
+    let play = "[  ▶  ]";
     let toggle = if app.status.state == PlayState::Playing {
-        "[Ⅱ]"
+        "[ || ]"
     } else {
-        "[▷]"
+        play
     };
-    for (text, target) in [
+    // Reserve the same columns in both states so the neighboring controls stay put.
+    let toggle_padding = (play.width() - toggle.width()) as u16;
+    let buttons = [
         ("[|◁]", Target::Previous),
         (toggle, Target::PlayPause),
         ("[▷|]", Target::Next),
-    ] {
-        if row.width < text.width() as u16 {
-            return;
-        }
-        let style = if target == Target::PlayPause { t.badge() } else { button };
-        app.mouse.add(control(f, &mut row, text, style), target);
-        control(f, &mut row, " ", t.base());
-    }
+    ];
+    let button_width =
+        (buttons.iter().map(|(text, _)| text.width() as u16 + 1).sum::<u16>() - 1 + toggle_padding).min(row.width);
+    let available = row.width.saturating_sub(button_width + 1) as usize;
 
     // Keep the buttons and percentage visible when a narrow window cannot fit a slider.
     let volume = super::mouse::volume_enabled(app);
-    let compact = row.width < 10;
-    let label = if row.width >= 33 {
+    let label = if available >= 33 {
         format!("{} ", app.t("vol"))
     } else {
         String::new()
     };
-    let (minus, plus) = if compact { ("−", "+") } else { ("[−]", "[+]") };
-    let slider = match row.width {
+    let (minus, plus) = if available < 10 { ("−", "+") } else { ("[−]", "[+]") };
+    let percent_width = if available >= minus.width() + plus.width() + 4 {
+        4
+    } else {
+        0
+    };
+    let slider = match available {
         60.. => 21,
         42.. => 11,
         33.. if title.is_none() => 11,
@@ -803,36 +863,87 @@ fn draw_controls(f: &mut Frame, app: &mut App, mut row: Rect, title: Option<&str
         "DSP"
     };
     let vol_width = if volume {
-        label.width() + minus.width() + slider + plus.width() + 4
+        label.width() + minus.width() + slider + plus.width() + percent_width
     } else {
         mode.width()
-    };
-    let mut rest = row;
-    let width = row.width.saturating_sub(vol_width as u16);
-    row.x += width;
-    row.width -= width;
-    rest.width = width.saturating_sub(1);
-    if volume {
-        let label = control(f, &mut row, &label, accent);
-        app.mouse.add(label, Target::VolumeLabel);
+    }
+    .min(available) as u16;
+
+    let draw_volume = |f: &mut Frame, app: &mut App, mut area: Rect| {
+        if !volume {
+            control(f, &mut area, mode, accent);
+            return;
+        }
         app.mouse
-            .add(control(f, &mut row, minus, button), Target::VolumeStep(-1));
+            .add(control(f, &mut area, &label, accent), Target::VolumeLabel);
+        app.mouse
+            .add(control(f, &mut area, minus, button_style), Target::VolumeStep(-1));
         if slider > 0 {
             let index = (app.settings.volume.clamp(0.0, 1.0) * (slider - 1) as f32).round() as usize;
-            let area = Rect::new(row.x, row.y, slider as u16, 1);
-            control(f, &mut row, &"━".repeat(index), accent);
-            control(f, &mut row, "●", Style::default().fg(t.fg).bold());
-            control(f, &mut row, &"─".repeat(slider - 1 - index), Style::default().fg(t.dim));
-            app.mouse.add(area, Target::Volume);
+            let mut track = take_columns(&mut area, slider as u16);
+            app.mouse.add(track, Target::Volume);
+            control(f, &mut track, &"━".repeat(index), accent);
+            control(f, &mut track, "●", Style::default().fg(t.fg).bold());
+            control(
+                f,
+                &mut track,
+                &"─".repeat(slider - 1 - index),
+                Style::default().fg(t.dim),
+            );
         }
-        app.mouse.add(control(f, &mut row, plus, button), Target::VolumeStep(1));
-        let percent = format!("{:>3}%", (app.settings.volume * 100.0).round());
         app.mouse
-            .add(control(f, &mut row, &percent, accent), Target::VolumeLabel);
-    } else {
-        control(f, &mut row, mode, accent);
+            .add(control(f, &mut area, plus, button_style), Target::VolumeStep(1));
+        if percent_width != 0 {
+            let percent = format!("{:>3}%", (app.settings.volume * 100.0).round());
+            app.mouse
+                .add(control(f, &mut area, &percent, accent), Target::VolumeLabel);
+        }
+    };
+
+    let appearance = &app.settings.appearance;
+    let (buttons_area, volume_area) = place_controls(
+        row,
+        button_width,
+        vol_width,
+        appearance.playback_alignment,
+        appearance.volume_alignment,
+    );
+    let mut button_row = buttons_area;
+    for (text, target) in buttons {
+        if button_row.width < text.width() as u16 {
+            break;
+        }
+        let style = if target == Target::PlayPause {
+            t.badge()
+        } else {
+            button_style
+        };
+        app.mouse.add(control(f, &mut button_row, text, style), target);
+        if target == Target::PlayPause {
+            take_columns(&mut button_row, toggle_padding);
+        }
+        take_columns(&mut button_row, 1);
+    }
+    if !volume_area.is_empty() {
+        draw_volume(f, app, volume_area);
     }
 
+    // Use the largest space between or outside the control groups for the track title and status.
+    let mut groups = [buttons_area, volume_area];
+    groups.sort_unstable_by_key(|group| group.x);
+    let mut end = row.x;
+    let mut free = Rect::new(row.x, row.y, 0, row.height);
+    for group in groups.into_iter().filter(|group| !group.is_empty()) {
+        let gap = group.x.saturating_sub(end);
+        if gap > free.width {
+            free = Rect::new(end, row.y, gap, row.height);
+        }
+        end = group.right();
+    }
+    if row.right() - end > free.width {
+        free = Rect::new(end, row.y, row.right() - end, row.height);
+    }
+    let mut row = free.inner(ratatui::layout::Margin::new(1, 0));
     let repeat = match app.repeat {
         Repeat::Off => "⟳ off",
         Repeat::All => "⟳ all",
@@ -844,17 +955,16 @@ fn draw_controls(f: &mut Frame, app: &mut App, mut row: Rect, title: Option<&str
         badges.push_str(mode);
     }
     let min_title = if title.is_some() { 14 } else { 0 };
-    if rest.width as usize >= badges.width() + min_title {
-        let mut right = rest;
-        right.x += rest.width - badges.width() as u16;
-        right.width = badges.width() as u16;
+    if row.width as usize >= badges.width() + min_title {
+        row.width -= badges.width() as u16;
+        let mut right = Rect::new(row.right(), row.y, badges.width() as u16, 1);
         control(f, &mut right, &badges, accent);
-        rest.width = rest.width.saturating_sub(badges.width() as u16 + 1);
+        row.width = row.width.saturating_sub(1);
     }
     if let Some(title) = title {
         let text = format!("{} {title}", state_icon(app.status.state));
-        let text = truncate(&text, rest.width as usize);
-        control(f, &mut rest, &text, t.base().bold());
+        let text = truncate(&text, row.width as usize);
+        control(f, &mut row, &text, t.base().bold());
     }
 }
 
@@ -893,8 +1003,7 @@ fn draw_progress(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn draw_transport(f: &mut Frame, app: &mut App, area: Rect) {
-    let st = &app.status;
+fn transport_title(app: &App) -> String {
     let title = match app.current_track() {
         Some(t) => format!(
             "{} — {}",
@@ -905,22 +1014,27 @@ fn draw_transport(f: &mut Frame, app: &mut App, area: Rect) {
                 t.artist.clone()
             }
         ),
-        None => st
+        None => app
+            .status
             .path
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| app.t("nothing_playing").into()),
     };
-    let title = if st.path.as_ref().is_some_and(|p| app.favorites.contains(p)) {
+    if app.status.path.as_ref().is_some_and(|p| app.favorites.contains(p)) {
         format!("★ {title}")
     } else {
         title
-    };
+    }
+}
+
+fn draw_transport(f: &mut Frame, app: &mut App, area: Rect, show_title: bool) {
+    let title = show_title.then(|| transport_title(app));
     // In a narrow panel the title fits better in the top border.
     let narrow = area.width < 43;
-    let b = if narrow {
-        let header = format!("{} {title}", state_icon(st.state));
+    let b = if let Some(title) = title.as_deref().filter(|_| narrow) {
+        let header = format!("{} {title}", state_icon(app.status.state));
         block(&truncate(&header, area.width.saturating_sub(4) as usize))
     } else {
         block(app.t("transport"))
@@ -928,7 +1042,7 @@ fn draw_transport(f: &mut Frame, app: &mut App, area: Rect) {
     let inner = b.inner(area);
     f.render_widget(b, area);
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)]).split(inner);
-    draw_controls(f, app, rows[0], (!narrow).then_some(title.as_str()));
+    draw_controls(f, app, rows[0], title.as_deref().filter(|_| !narrow));
     draw_progress(f, app, rows[1]);
     let q = format!(
         "{} {}  │  {} {}{}",
@@ -996,7 +1110,7 @@ fn draw_lyrics(f: &mut Frame, app: &mut App, area: Rect) {
             .collect();
         f.render_widget(Paragraph::new(visible), inner);
     }
-    draw_transport(f, app, rows[1]);
+    draw_transport(f, app, rows[1], true);
     draw_status(f, app, rows[2]);
 }
 
@@ -1509,6 +1623,19 @@ fn setting_value(app: &App, item: SettingItem) -> String {
                 LayoutStyle::Minimal => "layout_minimal",
             })
             .into(),
+        SettingItem::PlaybackAlignment | SettingItem::VolumeAlignment => {
+            let alignment = if item == SettingItem::PlaybackAlignment {
+                s.appearance.playback_alignment
+            } else {
+                s.appearance.volume_alignment
+            };
+            app.t(match alignment {
+                ControlAlignment::Left => "align_left",
+                ControlAlignment::Center => "align_center",
+                ControlAlignment::Right => "align_right",
+            })
+            .into()
+        }
         SettingItem::Images => {
             let b = backend(app).label(s.language);
             match s.appearance.images {
@@ -1638,6 +1765,8 @@ fn setting_label(app: &App, item: SettingItem) -> String {
         SettingItem::Demo => "set_demo",
         SettingItem::Color => "set_color",
         SettingItem::Layout => "set_layout",
+        SettingItem::PlaybackAlignment => "set_playback_alignment",
+        SettingItem::VolumeAlignment => "set_volume_alignment",
         SettingItem::Images => "set_images",
         SettingItem::VinylMotion => "set_vinyl_motion",
         SettingItem::CoversOnline => "set_covers_online",
