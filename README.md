@@ -21,7 +21,8 @@ XX Player indexes your music folders in SQLite and plays files where they are.
 It opens in a 90s Hi-Fi layout with a spectrum display and stereo level meters.
 Press `O` to switch to Vinyl or Minimal, or `V` to fit the player into a small terminal pane.
 
-The library supports FLAC, WAV, MP3, Ogg, ALAC, AIFF, and CAF.
+The library scans `.flac`, `.wav`, `.mp3`, `.ogg`, `.oga`, `.m4a`, `.alac`, `.aif`, `.aiff`, and `.caf` files.
+Playback depends on the codec inside the file.
 Local playback works offline. Network access is off by default.
 
 ## Screenshots
@@ -36,11 +37,14 @@ Local playback works offline. Network access is off by default.
 
 ## Quick start
 
-| Platform | Run a packaged build |
+Download [XX Player v0.1.0](https://github.com/kaori050/xx-player/releases/tag/v0.1.0).
+The release includes `SHA256SUMS.txt` for all three downloads.
+
+| Platform | Run the packaged build |
 | --- | --- |
-| Windows | Open `xx-player.exe` or run `.\xx-player.exe` in PowerShell. |
-| macOS | Extract the archive and open **XX Player.app** in Finder. It launches the player in Terminal. You can also run `./xx-player` from the extracted folder. |
-| Linux | Run `./xx-player` in a terminal. |
+| Windows x64 | Open `xx-player.exe` or run `.\xx-player.exe` in PowerShell. |
+| macOS 11+ (Apple Silicon and Intel) | Extract `xx-player-macOS-universal.zip`. In the **XX Player** folder, open **XX Player.app** in Finder or run `./xx-player` in Terminal. The app has no Apple Developer ID signature or notarization. |
+| Linux x86-64 | Extract `xx-player-linux-x86_64.tar.gz`, enter `xx-player-linux-x86_64`, and run `./xx-player`. This binary requires glibc 2.43 or later and `libasound.so.2`. For older systems, [build from source](#linux). |
 
 If you have the source code, [install the build dependencies](#build-from-source) and run
 `cargo run --release --locked` from the project root.
@@ -50,7 +54,7 @@ If you have the source code, [install the build dependencies](#build-from-source
 3. **Play an album.** Open **Albums**, choose an album, and double-click a track or press `Enter`. The track list becomes your queue. Press `Space` to pause or resume.
 
 When you quit with `Q`, XX Player saves the queue, playback position, repeat mode, and shuffle setting.
-The next session opens **paused** at the saved position.
+If the saved track is still available, the player loads it **paused** at the saved position.
 
 ## Controls
 
@@ -60,9 +64,11 @@ You can also click a tab, select an EQ band, or click the library header to go b
 
 ### Browse and play
 
+These shortcuts apply on the main screen. Inside a text field, letters go into the field.
+
 | Key | Action |
 | --- | --- |
-| `↑` / `↓`, `PgUp` / `PgDn` | Move one row or one page |
+| `↑` / `↓`, `PgUp` / `PgDn` | Move one row or ten rows |
 | `Home` / `End` | Jump to the first or last item |
 | `Enter` | Open the selection or play a track |
 | `→` | Open a selected group |
@@ -71,9 +77,9 @@ You can also click a tab, select an EQ band, or click the library header to go b
 | `Space` | Pause or resume |
 | `N` / `P` | Next or previous track |
 | `Shift+←` / `Shift+→` | Seek back or forward five seconds |
-| `+` / `-` | Adjust the player volume |
+| `+` / `-` | Adjust DSP volume by five percentage points |
 | `R` / `Z` | Cycle repeat modes (off, all, one) or toggle shuffle |
-| `/` | Search the local library. Press `Tab` on a track to queue it and keep searching. |
+| `/` | Search the local library. On a track, `Tab` appends it to the queue and keeps search open. `Enter` replaces the queue with that track and starts playback. |
 | `Shift+F` | Open [Find FLAC](#find-flac) |
 | `A` / `L` | Add the selection to the queue or a playlist |
 | `D` | Remove a queue or playlist entry, or delete a selected playlist |
@@ -97,29 +103,48 @@ You can also click a tab, select an EQ band, or click the library header to go b
 | `?` | Show shortcuts and recent messages |
 | `Q` | Quit from the main or mini screen |
 
-Remap shortcuts under **Settings → Controls**. Navigation keys are reserved.
+In Settings, `PgUp` and `PgDn` jump between sections. Under **Controls**, press `Enter` on an action,
+then press a new shortcut. During capture, `Backspace` restores the default and `Esc` cancels.
+Unmodified navigation keys and `Ctrl+C` are reserved.
+
 On a Russian keyboard layout, use the same physical keys as on QWERTY.
 For example, `Ы` opens Settings, `Т` and `З` switch tracks, and `Shift+А` opens Find FLAC.
+On Windows, Caps Lock alone keeps `F` on the library filter and `C` on color selection.
+Some terminals report uppercase letters as Shift combinations, so turn Caps Lock off there before using `C` or `F`.
 On the main screen, `.` and `,` also open local search and help unless you bind them to other commands.
 Text fields preserve the letters you type.
 
 ## Music library
 
-Use **Settings → Library** to add folders, choose an import destination, or toggle folder monitoring.
-XX Player checks your folders at startup. For libraries with more than 256 tracks, it loads the saved
-index in the background so you can use the interface immediately. Press `F5` to rescan manually.
+Use **Settings → Library → Music folders** to index music in place, including subfolders.
+XX Player checks your folders at startup even if **Auto-scan (watch folders)** is off.
+That setting controls monitoring while the player runs and is on by default.
+For libraries with more than 256 tracks, the saved index loads in the background.
+Press `F5` on the main screen to rescan manually.
 
-- **Import** from the `M` menu checks audio files and copies them into the import folder in the background. Adding a library folder leaves the files in place.
-- **Hi-Res** filters the library by bit depth or sample rate (over 16 bits or above 48 kHz). The import check also examines decoded samples for zero padding and signs of upsampling. A filename alone never determines quality.
-- **Playlists** support M3U and M3U8 import and M3U8 export.
-- **Favorites** shows your starred tracks. `H` acts on the selected track in a list and on the current track in mini mode or the lyrics view.
+### Import and audio quality
+
+Choose **M → Import file or folder…** to copy music in the background. The default destination
+is `Imported` inside your first music folder. You can set **Settings → Library → Import folder**
+to a different location or use it before adding a music folder.
+
+- **Folder import** checks only the top level for `.flac`, `.wav`, `.aiff`, `.aif`, `.m4a`, and `.alac` files. To include subfolders or an entire MP3 collection, add a music folder instead.
+- **File import** accepts an individual audio file or a [single-file FLAC album's CUE sheet](#single-file-flac-albums-and-cue-sheets). The player copies matching CUE and LRC files alongside newly imported audio and skips existing filenames.
+- **The Hi-Res library filter** uses the indexed format. A track qualifies at **24 bits or more** or a sample rate **above 48 kHz**.
+- **The import report** checks up to 45 seconds of decoded audio for zero padding and signs of upsampling. It reports Hi-Res when the effective depth (or declared depth if unavailable) exceeds 16 bits or the rate exceeds 48 kHz, provided it detects no upsampling. The report and library filter can therefore disagree.
+
+### Playlists, favorites, and sleep timer
+
+- **Playlists** support M3U and M3U8 import and M3U8 export. Use **Settings → Library → Import M3U/M3U8** to load a UTF-8 playlist. Relative paths resolve from the playlist folder. Missing files are skipped.
+- **Favorites** shows your starred tracks. `H` uses the selected track in the main list or queue. If no track is selected, it uses the current track, as it does in mini mode, Info, Lyrics, and Diagnostics.
 - **Recently played** keeps the last 200 distinct tracks locally. Playing a track again moves it to the top.
 - **Sleep timer** pauses playback after 1–1440 minutes. Enter `0` to cancel. The countdown continues while paused and ends when you quit. The computer stays on.
 
 ### Single-file FLAC albums and CUE sheets
 
-Place the CUE sheet next to the FLAC file, then press `F5`. A matching filename works,
-as does a differently named sheet that points to the FLAC with a `FILE` entry.
+Place the CUE sheet next to the FLAC file, then press `F5`. The sheet needs one `FILE` entry
+and an `INDEX 01` for each track. The scanner first matches the base name in `FILE` against
+FLAC files in that folder. If that fails, it looks for a FLAC with the same base name as the CUE sheet.
 
 ```text
 Live Set/
@@ -146,7 +171,7 @@ The highlight follows the playback position, including after a seek.
 
 For a CUE album, use `Live Set.lrc` for timestamps measured from the start of the album.
 A per-track file such as `Live Set.02.lrc` takes priority and starts its clock at the beginning of track 2.
-CUE and LRC files can use UTF-8, UTF-16 with a byte order mark, or Windows-1251.
+CUE and LRC files can be up to 2 MiB each. Use UTF-8, UTF-16 with a byte order mark, or Windows-1251.
 
 ## Audio output
 
@@ -154,20 +179,25 @@ The player shows the source format and the active output format separately.
 It requests the track's sample rate when the device supports it. If conversion is necessary,
 the output line shows the resampling step. XX Player uses Rubato for sample-rate conversion.
 
-**Gapless playback** is automatic. The player decodes about half a second of the next track
-in advance. With compatible output settings, the next track starts immediately after the last
-sample of the current one. Silence in the recording remains audible. Reopening a device at
-a different sample rate can introduce a short gap.
+To change devices, go to **Settings → Sound → Output device**, use `←` or `→` to highlight a device,
+then press `Enter` to apply it.
+
+**Gapless playback** is automatic. The player tries to decode about half a second of the next track
+in advance. If the next track is ready and can use the current output, it starts immediately after
+the last sample of the current track. Silence in the recording remains audible. Reopening the device
+for a different format can introduce a short gap.
 
 | Mode | What happens to the audio |
 | --- | --- |
-| DSP | Player volume, EQ, ReplayGain, preamp, and limiter settings apply. |
-| Direct | Bypasses player volume and DSP. Sample-rate and format conversion can still occur. |
+| DSP (default) | Player volume, ReplayGain, and the limiter apply according to settings. The manual preamp and optional automatic preamp work only when EQ is enabled. |
+| Direct | Bypasses volume, EQ, preamp, ReplayGain, and the limiter. Pause fades and clipping protection remain active. Sample-rate and format conversion can still occur. |
 | Bit-perfect (Windows) | Requires a compatible exclusive output and preserves decoded integer PCM values through the handoff to WASAPI. |
+
+In Direct mode, `+` and `-` change the stored DSP volume. In Bit-perfect mode, the player locks volume controls.
 
 ### WASAPI Exclusive on Windows
 
-On Windows, XX Player starts in **Shared** mode. To try exclusive access, open **Settings → Sound → WASAPI**
+New Windows profiles use **Shared** mode. To try exclusive access, open **Settings → Sound → WASAPI**
 and choose **Exclusive**. Lower the volume on your amplifier or headphones first, since output
 levels can change.
 
@@ -182,9 +212,9 @@ the reason. Check the output line for the active mode. DSP and Direct are indepe
 
 **Turn down the hardware volume before enabling this mode.** Player volume controls are bypassed.
 
-1. Open **Settings → Sound → Bit-perfect** and press `Enter`. Playback pauses.
-2. Press `Esc`, then `Space` to resume.
-3. Look for `Bit-perfect · Exclusive` in the output line. Turn Bit-perfect off to restore the previous WASAPI and DSP settings.
+1. Open **Settings → Sound → Bit-perfect** and press `Enter`. Enabling it pauses the current track.
+2. Press `Esc`, then `Space` to resume, or start a track from the library.
+3. Look for `Bit-perfect · Exclusive` in the output line. Turn Bit-perfect off to return to the saved WASAPI and output modes.
 
 Supported sources are FLAC, ALAC, and signed integer PCM such as WAV, with a known depth of
 16 or 24 bits and one or two channels. The device must support the same sample rate and channel
@@ -192,8 +222,9 @@ count with enough valid bits. For example, a 16-bit sample sent to a 24-bit outp
 zero bits at the low end.
 
 The player bypasses volume, EQ, ReplayGain, the limiter, resampling, and pause fades.
-If exact output is unavailable, playback reports the reason and stops instead of falling back to Shared.
-This also applies to the next queued track. XX Player cannot verify what a driver, wireless link, or DAC does after that.
+If exact output is unavailable for the current or next track, playback stops and the player reports
+the reason. There is no Shared fallback in this mode. An unexpected buffer underrun also interrupts playback.
+XX Player cannot verify what a driver, wireless link, or DAC does after the WASAPI handoff.
 
 ### Equalizer
 
@@ -204,33 +235,37 @@ Press `E` to open the equalizer. Select a band with `←` / `→` or click it.
 | `↑` / `↓` | Adjust the selected band by 0.5 dB |
 | `PgUp` / `PgDn` | Adjust by 3 dB |
 | `0` / `R` | Reset one band or apply the Flat preset |
-| `[` / `]` | Adjust the preamp |
+| `[` / `]` | Adjust the preamp in 0.5 dB steps from −24 to +12 dB |
 | `,` / `.` | Previous or next preset |
 | `W` / `X` | Save or delete a custom preset |
 | `B` / `A` / `L` | Toggle EQ bypass, automatic preamp, or the limiter |
-| `M` | Switch between Direct and DSP |
-| `Esc` | Save and return |
+| `M` | Switch between Direct and DSP when Bit-perfect is off |
+| `Esc`, `E`, or `Q` | Save and return |
 
 ## Appearance and cover art
 
 Under **Settings → Appearance**, choose **90s Hi-Fi** (default), **Vinyl**, or **Minimal**.
-The eleven palettes are Cyan, Green, Black, Pink, Red, Purple, Electric blue, Mint, Amber,
+The eleven palettes are Cyan (default), Green, Black, Pink, Red, Purple, Electric blue, Mint, Amber,
 Tangerine, and Lime. You can also change the language, startup mode, and vinyl animation.
 
-In **Settings → Visualizer**, Auto allows up to 60 FPS during animated playback and up to
-30 FPS during navigation or with reduced motion. The player skips continuous redraws when idle.
-You can set a fixed cap from 5 to 60 FPS. Older configurations migrate 30 and 60 FPS to Auto once.
+Under **Settings → Visualizer → Frame rate**, **Auto** is the default. It targets up to 60 FPS
+during the demo and active playback on the main, mini, and EQ screens. The target drops to 30 FPS
+with **Reduce motion**, during input on the main screen, or when a search or menu covers playback.
+The player skips continuous redraws when idle. Fixed caps run from 5 to 60 FPS in steps of 5.
+Loading a settings file with `config_version` below 4 converts 30 and 60 FPS to Auto.
 
 The player looks for a manual cover choice, embedded artwork, then an image in the track folder.
 Use a JPEG or PNG named `cover`, `folder`, `front`, `album`, or `albumart`.
-You can choose a file or a placeholder from `M`. For online artwork, enable networking and online covers.
+You can choose a file or a placeholder from `M`. For online artwork, turn on **Network (online search and covers)**
+under **Settings → Online search** and **Download covers online** under **Settings → Covers**.
 XX Player can then look up releases on MusicBrainz and fetch images from the Cover Art Archive.
 
 ### Terminal graphics
 
 Automatic detection checks for Kitty graphics, Sixel, or iTerm2 images. If the terminal does
 not respond within two seconds, the player falls back to Unicode half blocks (`▀`).
-If artwork flickers or looks distorted, select **Half blocks**, **Text**, or **Off**.
+If artwork flickers or looks distorted, open **Settings → Appearance → Images**
+and select **half-blocks**, **text art**, or **off**.
 
 | Terminal | Graphics to try |
 | --- | --- |
@@ -250,13 +285,13 @@ Mouse controls require a terminal that forwards mouse events.
 ## Diagnostics
 
 Press `F3` from the main or mini screen, or choose **Diagnostics** from `M`.
-Playback shortcuts still work here. Press `F3` or `Esc` to return.
+Playback shortcuts still work here. Press `F3`, `Esc`, or `Backspace` to return.
 
 | Reading | How to interpret it |
 | --- | --- |
-| PCM buffer | Decoded audio waiting for output, in percent, milliseconds, and frames. This measures the player's queue. It switches to the next buffer during a gapless transition. |
+| PCM buffer | Decoded audio waiting for output, in percent and milliseconds. Taller windows also show the frame count. This is the audio buffer, separate from the track queue. |
 | Short reads | Audio blocks that had fewer samples available than requested. A partial block at the end of a track can also increment this count. |
-| Clipping | Blocks in which the player detected clipping. |
+| Clipping | Blocks where the player clamped at least one sample outside the range −1 to +1. Bit-perfect mode skips this check. |
 | Player load | Process CPU, actual FPS, and mean time to process and draw a frame. 100% CPU represents one logical core. |
 | Before opening | A snapshot of the preceding screen, useful for checking visualizer load. CPU readings update once per second. |
 | Cover cache | Memory use, hits, and misses. Identical covers share a decoded image. The cache holds up to 64 images or 32 MiB and evicts the least recently used first. |
@@ -265,35 +300,41 @@ Playback shortcuts still work here. Press `F3` or `Esc` to return.
 
 ## Find FLAC
 
-Press `Shift+F` and type an artist or track. Search starts after a 350 ms pause.
-With networking off, the panel can still find local music and generate store search links.
-Opening an external link launches your browser.
+Press `Shift+F` to open **Find FLAC**. If the current track is in the library, the panel searches for it immediately.
+Press `Ctrl+U` to clear the field. After you type, search starts after a 350 ms pause.
+With networking off, you can still search local music on the **Tracks** tab and generate store
+links on the first page of **Compilations & albums**. Opening an external link launches your browser.
 
 Enable network requests under **Settings → Online search**. You can choose providers,
 set a contact for the MusicBrainz user agent, change the store country (default `FR`),
 and enter a Jamendo client ID. MusicBrainz requests are spaced at least 1.1 seconds apart.
 
-Albums and compilations that contain the requested artist and track appear ahead of other
-releases, individual tracks, and store links. Within a group, confirmed FLAC availability,
-bit depth, sample rate, and match strength affect ranking. Separate editions stay separate.
+On **Compilations & albums**, releases that contain the requested artist and track rank above
+other albums and compilations. Store links appear last. Individual tracks appear on **Tracks**.
+Within a group, results favor confirmed FLAC, then higher bit depth, sample rate, and match score.
+Strict quality filters exclude unknown values. For local tracks, **confirmed FLAC** requires
+an import verification result for that file in the current session.
 
 | Key | Action |
 | --- | --- |
 | `Tab` | Switch between Compilations & albums and Tracks |
 | `↑` / `↓` | Select a result |
+| `PgUp` / `PgDn` | Request the previous or next results page |
 | `Enter` | Open the selection, or run the search and highlight the best match if nothing is selected |
 | `Ctrl+F` | Show only confirmed FLAC results |
 | `Ctrl+B` / `Ctrl+R` | Toggle the 24-bit or 96 kHz minimum |
-| `Ctrl+P` | Cycle through all, free, and paid offers |
-| `Ctrl+L` | Cycle through country filters |
-| `Ctrl+T` | Show or hide the release track list |
+| `Ctrl+P` | Cycle through all, free (including local files), and paid (including store links and unknown prices) |
+| `Ctrl+L` | Filter results by country or show any country. The store region stays as set in Settings. |
+| `Ctrl+T` | Open or close a selected MusicBrainz release's track list |
 | `Ctrl+Y` / `Ctrl+K` | Copy a link or the search query |
-| `Ctrl+O` | Search Qobuz |
+| `Ctrl+O` | Open Qobuz for the configured store region |
 | `Esc` | Go back or close the panel |
 
-A local result plays in XX Player. A confirmed Jamendo offer with download permission opens
-the FLAC link. A MusicBrainz release opens its release page. Qobuz, Bandcamp, and NativeDSD
-links open store searches. For HDtracks, the player opens the catalog and shows the query to copy.
+Opening a local result replaces the queue with that one track and starts playback.
+On **Tracks**, a confirmed Jamendo offer with download permission opens the FLAC link.
+MusicBrainz releases open their release pages. Bandcamp and NativeDSD open store searches.
+Qobuz opens a search for `FR` and `DE`. For other Qobuz regions and for HDtracks,
+the player opens the catalog. Press `Ctrl+K` to copy the query and paste it into the store.
 External links must use HTTPS and a supported host.
 
 ## Build from source
@@ -360,10 +401,10 @@ distribution's ALSA bridge is installed. Common package names are `pipewire-alsa
 
 | Option | Purpose |
 | --- | --- |
-| `--mini` | Start in mini mode |
+| `--mini` | Start in mini mode if at least one music folder is configured. Otherwise, show the folder setup screen. |
 | `--demo` | Show the silent visualizer demo without replacing the queue |
 | `--gen-test-media <folder>` | Generate sample FLAC files at 44.1, 48, and 96 kHz, artwork, a WAV, and a deliberately damaged test file |
-| `--check-playback <file>...` | Test playback, pause, seeking, and track changes without the UI. Returns a nonzero exit code on failure. |
+| `--check-playback <file>...` | Test playback, pause, and seeking on the first file. A second file adds a track-change check. Additional files are ignored. Returns a nonzero exit code on failure. |
 | `--list-devices` | List audio output devices |
 | `-h` / `--help` | Print help |
 | `-V` / `--version` | Print the version |
@@ -387,7 +428,7 @@ receive defaults, and the player can recover individual invalid fields.
 | `XX_PLAYER_OUTPUT` | `null` runs the audio pipeline silently, `none` simulates a missing device, and `cpal` selects normal platform output. |
 | `XX_PLAYER_COLORS=16` | Force the 16-color palette |
 | `XX_PLAYER_NO_GRAPHICS_QUERY=1` | Skip the terminal graphics probe and use half blocks in Auto mode |
-| `JAMENDO_CLIENT_ID` | Supply a Jamendo client ID for online search |
+| `JAMENDO_CLIENT_ID` | Supply a Jamendo client ID when the corresponding setting is empty |
 
 ## Development checks
 
