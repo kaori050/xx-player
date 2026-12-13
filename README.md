@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="#screenshots">Screenshots</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#audio-output">Audio output</a> ·
@@ -22,6 +23,16 @@ Press `O` to switch to Vinyl or Minimal, or `V` to fit the player into a small t
 
 The library supports FLAC, WAV, MP3, Ogg, ALAC, AIFF, and CAF.
 Local playback works offline. Network access is off by default.
+
+## Screenshots
+
+**Home** · Browse your library while the 90s Hi-Fi panel shows the current track, cover art, and spectrum.
+
+[![Home screen with the library and the pink Hi-Fi player](images/home.png)](images/home.png)
+
+| All Tracks | Settings |
+| :---: | :---: |
+| [![Track list with FLAC quality, duration, and the currently playing track](images/all-tracks.png)](images/all-tracks.png) | [![Library, audio, appearance, and visualizer settings in the mint theme](images/settings.png)](images/settings.png) |
 
 ## Quick start
 

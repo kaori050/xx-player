@@ -45,7 +45,8 @@ def package(binary, archive):
         add("xx-player", CLI, 0o755)
         add("XX Player.command", CLI, 0o755)
         add("README.md", (ROOT / "README.md").read_bytes())
-        add("images/logo.png", (ROOT / "images/logo.png").read_bytes())
+        for image in ("logo.png", "home.png", "all-tracks.png", "settings.png"):
+            add(f"images/{image}", (ROOT / "images" / image).read_bytes())
 
 
 if __name__ == "__main__":
