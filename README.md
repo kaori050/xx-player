@@ -14,7 +14,8 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#audio-output">Audio output</a> ·
-  <a href="#build-from-source">Build from source</a>
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="#donate">♥ Donate</a>
 </p>
 
 XX Player indexes your music folders in SQLite and plays files where they are.
@@ -459,3 +460,17 @@ python3 tests/pty_acceptance.py "$scratch" ./target/release/xx-player "$scratch/
 The CI workflow runs formatting, Clippy, tests, release builds, and a virtual playback check
 on Ubuntu, macOS, and Windows. See `.github/workflows/ci.yml` for the workflow and `PROGRESS.md`
 for earlier test results and limitations.
+
+## Donate
+
+If you enjoy XX Player, you can support development through [PayPal](https://paypal.me/OleksiiAvetysian) or crypto.
+
+### Crypto
+
+**ETH and all tokens on EVM-compatible networks** are welcome at this address.
+
+```text
+0xe7da9291f43521AD40549A4d19cF6e4ca6AbC598
+```
+
+Check the network, token, and recipient address in your wallet before sending.
