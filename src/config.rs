@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::eq::BAND_COUNT;
+use crate::audio::eq::{BAND_COUNT, Filter, graphic_filters};
 use crate::i18n::Lang;
 
 #[derive(Debug, Clone)]
@@ -103,6 +103,10 @@ pub struct EqSettings {
     /// id встроенного пресета или `user:<имя>`.
     pub preset: String,
     pub user_presets: Vec<UserPreset>,
+    pub parametric: bool,
+    pub filters: [Filter; BAND_COUNT],
+    pub parametric_preamp: f32,
+    pub headphone_profile: Option<String>,
 }
 
 impl Default for EqSettings {
@@ -114,6 +118,10 @@ impl Default for EqSettings {
             auto_preamp: true,
             preset: "flat".into(),
             user_presets: Vec::new(),
+            parametric: false,
+            filters: graphic_filters(&[0.0; BAND_COUNT]),
+            parametric_preamp: 0.0,
+            headphone_profile: None,
         }
     }
 }
@@ -177,6 +185,11 @@ pub enum LayoutStyle {
     #[default]
     Hifi,
     Minimal,
+    Cassette,
+}
+
+impl LayoutStyle {
+    pub const ALL: &[Self] = &[Self::Vinyl, Self::Hifi, Self::Minimal, Self::Cassette];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -335,10 +348,13 @@ pub struct Settings {
     /// Идентификатор устройства CPAL; `None` — устройство по умолчанию.
     pub device: Option<String>,
     pub wasapi_exclusive: bool,
+    pub exclusive_output: bool,
     pub bit_perfect: bool,
+    pub dsd_dop: bool,
     pub output_mode: OutputMode,
     pub replaygain: ReplayGainMode,
     pub limiter: bool,
+    pub crossfeed: u8,
     pub filter: LibraryFilter,
     pub startup_mode: StartupMode,
     pub eq: EqSettings,
@@ -359,10 +375,13 @@ impl Default for Settings {
             volume: 0.8,
             device: None,
             wasapi_exclusive: false,
+            exclusive_output: false,
             bit_perfect: false,
+            dsd_dop: false,
             output_mode: OutputMode::Dsp,
             replaygain: ReplayGainMode::Off,
             limiter: true,
+            crossfeed: 0,
             filter: LibraryFilter::All,
             startup_mode: StartupMode::Normal,
             eq: EqSettings::default(),
@@ -377,6 +396,23 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn prefer_exclusive(&self) -> bool {
+        if cfg!(windows) {
+            self.wasapi_exclusive
+        } else {
+            self.exclusive_output
+        }
+    }
+
+    pub fn toggle_exclusive(&mut self) -> bool {
+        let prefer = !self.prefer_exclusive();
+        if cfg!(windows) {
+            self.wasapi_exclusive = prefer;
+        } else {
+            self.exclusive_output = prefer;
+        }
+        prefer
+    }
     /// Загрузка с восстановлением: старые конфиги дополняются значениями по умолчанию,
     /// повреждённые поля отбрасываются по одному, нечитаемый файл сохраняется как `*.corrupt`.
     pub fn load(path: &Path) -> (Self, Option<String>) {
@@ -465,11 +501,21 @@ impl Settings {
 
     pub fn sanitize(&mut self) {
         self.bit_perfect &= cfg!(windows);
+        self.dsd_dop &= cfg!(windows);
         self.volume = self.volume.clamp(0.0, 1.0);
         for g in &mut self.eq.gains_db {
             *g = crate::audio::eq::quantize_gain(*g);
         }
         self.eq.preamp_db = self.eq.preamp_db.clamp(-24.0, 12.0);
+        self.eq.parametric_preamp = if self.eq.parametric_preamp.is_finite() {
+            self.eq.parametric_preamp.clamp(-24.0, 12.0)
+        } else {
+            0.0
+        };
+        for filter in &mut self.eq.filters {
+            filter.sanitize();
+        }
+        self.crossfeed = self.crossfeed.min(3);
         self.visual.bands = self.visual.bands.clamp(4, 64);
         if self.visual.fps != 0 {
             self.visual.fps = self.visual.fps.clamp(5, 60);

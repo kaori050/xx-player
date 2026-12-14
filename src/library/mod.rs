@@ -37,7 +37,9 @@ fn sidecar_text(path: &Path) -> Result<String> {
         .collect())
 }
 
-pub const AUDIO_EXTENSIONS: &[&str] = &["flac", "wav", "mp3", "ogg", "oga", "m4a", "alac", "aif", "aiff", "caf"];
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "flac", "wav", "mp3", "ogg", "oga", "m4a", "alac", "aif", "aiff", "caf", "dsf", "dff",
+];
 
 pub fn is_audio_file(p: &Path) -> bool {
     p.extension()

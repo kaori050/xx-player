@@ -65,13 +65,15 @@ pub enum SettingItem {
     // Звук
     Volume,
     Device,
-    #[cfg(windows)]
     WasapiExclusive,
     #[cfg(windows)]
     BitPerfect,
+    #[cfg(windows)]
+    DsdDop,
     Mode,
     ReplayGain,
     Limiter,
+    Crossfeed,
     AutoPreamp,
     EqScreen,
     Sleep,
@@ -126,13 +128,15 @@ pub const SECTIONS: &[(Section, &[SettingItem])] = &[
         &[
             SettingItem::Volume,
             SettingItem::Device,
-            #[cfg(windows)]
             SettingItem::WasapiExclusive,
             #[cfg(windows)]
             SettingItem::BitPerfect,
+            #[cfg(windows)]
+            SettingItem::DsdDop,
             SettingItem::Mode,
             SettingItem::ReplayGain,
             SettingItem::Limiter,
+            SettingItem::Crossfeed,
             SettingItem::AutoPreamp,
             SettingItem::EqScreen,
             SettingItem::Sleep,
@@ -271,6 +275,17 @@ pub fn handle_key(app: &mut App, k: KeyEvent) {
         Screen::AddRoot { first_run } => handle_add_root(app, k, first_run),
         Screen::Browse => handle_browse(app, k),
         Screen::Main => handle_main(app, k),
+        Screen::Visualizer => {
+            let action = app.keymap.action_for(&k);
+            if matches!(k.code, KeyCode::Esc | KeyCode::Backspace) || action == Some(Action::Visualizer) {
+                app.leave_overlay_screen();
+            } else if !action.is_some_and(|action| handle_transport(app, action))
+                && matches!(k.code, KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab)
+            {
+                app.visual_view
+                    .cycle(matches!(k.code, KeyCode::Left | KeyCode::BackTab));
+            }
+        }
         Screen::Lyrics | Screen::Diagnostics => {
             let action = app.keymap.action_for(&k);
             let toggle = if app.screen == Screen::Diagnostics {
@@ -357,6 +372,7 @@ fn handle_global(app: &mut App, act: Action) -> bool {
         Action::Favorite => app.toggle_favorite(),
         Action::Lyrics => app.open_lyrics(),
         Action::Diagnostics => app.open_screen(Screen::Diagnostics),
+        Action::Visualizer => app.open_screen(Screen::Visualizer),
         Action::Sleep => app.open_prompt(PromptKind::Sleep, ""),
         Action::More => app.more_menu = Some(0),
         Action::CycleColor => {
@@ -507,6 +523,7 @@ pub enum MoreItem {
     ImportFile,
     RescanImport,
     Diagnostics,
+    Visualizer,
     Settings,
 }
 
@@ -522,6 +539,7 @@ pub const MORE_ITEMS: &[MoreItem] = &[
     MoreItem::RescanImport,
     MoreItem::Diagnostics,
     MoreItem::Settings,
+    MoreItem::Visualizer,
 ];
 
 fn handle_more(app: &mut App, k: KeyEvent) {
@@ -560,6 +578,7 @@ pub fn run_more(app: &mut App, item: MoreItem) {
         }
         MoreItem::RescanImport => app.rescan_import_dir(),
         MoreItem::Diagnostics => app.open_screen(Screen::Diagnostics),
+        MoreItem::Visualizer => app.open_screen(Screen::Visualizer),
         MoreItem::Settings => app.open_screen(Screen::Settings),
     }
 }
@@ -593,6 +612,7 @@ fn handle_prompt(app: &mut App, k: KeyEvent) {
             | PromptKind::ImportM3u
             | PromptKind::ImportDir
             | PromptKind::CoverFile
+            | PromptKind::ImportAutoEq
             | PromptKind::ImportFile
     );
     match p.input.handle(k) {
@@ -871,6 +891,13 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
             }
         }
         #[cfg(windows)]
+        SettingItem::DsdDop => {
+            if enter {
+                s.dsd_dop = !s.dsd_dop;
+                app.engine.send(Command::SetDop(s.dsd_dop));
+            }
+        }
+        #[cfg(windows)]
         SettingItem::WasapiExclusive | SettingItem::Mode if s.bit_perfect => app.notify(app.t("bit_perfect_lock")),
         SettingItem::Device => {
             let n = app.devices.len() + 1;
@@ -881,10 +908,8 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
                 app.device_sel = (app.device_sel as i32 + d).rem_euclid(n as i32) as usize;
             }
         }
-        #[cfg(windows)]
         SettingItem::WasapiExclusive => {
-            s.wasapi_exclusive = !s.wasapi_exclusive;
-            app.engine.send(Command::SetExclusive(s.wasapi_exclusive));
+            app.engine.send(Command::SetExclusive(s.toggle_exclusive()));
         }
         SettingItem::Mode => {
             s.output_mode = if s.output_mode == OutputMode::Dsp {
@@ -909,6 +934,10 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
         SettingItem::AutoPreamp => {
             s.eq.auto_preamp = !s.eq.auto_preamp;
             app.eq_changed();
+        }
+        SettingItem::Crossfeed => {
+            s.crossfeed = cycle(&[0, 1, 2, 3], s.crossfeed, d);
+            app.apply_audio_settings();
         }
         SettingItem::EqScreen => {
             if enter {
@@ -942,11 +971,7 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
             app.needs_clear = true;
         }
         SettingItem::Layout => {
-            s.appearance.layout = cycle(
-                &[LayoutStyle::Vinyl, LayoutStyle::Hifi, LayoutStyle::Minimal],
-                s.appearance.layout,
-                d,
-            );
+            s.appearance.layout = cycle(LayoutStyle::ALL, s.appearance.layout, d);
             app.needs_clear = true;
         }
         SettingItem::PlaybackAlignment => {
@@ -1128,6 +1153,26 @@ fn handle_eq(app: &mut App, k: KeyEvent) {
     }
     let shift = k.modifiers.contains(KeyModifiers::SHIFT);
     let b = app.eq_sel;
+    if k.code == KeyCode::F(6) {
+        app.settings.eq.parametric = !app.settings.eq.parametric;
+        app.eq_changed();
+        app.save_settings();
+        return;
+    }
+    if k.code == KeyCode::F(7) {
+        let profiles = crate::audio::autoeq::PROFILES;
+        let index = profiles
+            .iter()
+            .position(|(name, _)| Some(*name) == app.settings.eq.headphone_profile.as_deref());
+        let (name, text) = profiles[index.map_or(0, |i| (i + 1) % profiles.len())];
+        if let Err(err) = app.load_autoeq(name, text) {
+            app.notify(format!("AutoEQ: {err}"));
+        }
+        return;
+    }
+    if app.settings.eq.parametric && handle_parametric_eq(app, k) {
+        return;
+    }
     match command_key(k).code {
         KeyCode::Esc => {
             app.save_settings();
@@ -1184,4 +1229,63 @@ fn handle_eq(app: &mut App, k: KeyEvent) {
         }
         _ => {}
     }
+}
+
+fn handle_parametric_eq(app: &mut App, k: KeyEvent) -> bool {
+    use crate::audio::eq::FilterKind;
+    let code = command_key(k).code;
+    match code {
+        KeyCode::Tab | KeyCode::BackTab => {
+            let step = if code == KeyCode::BackTab { 3 } else { 1 };
+            app.eq_field = (app.eq_field + step) % 4;
+        }
+        KeyCode::Left => app.eq_sel = app.eq_sel.saturating_sub(1),
+        KeyCode::Right => app.eq_sel = (app.eq_sel + 1).min(BAND_COUNT - 1),
+        KeyCode::Char('i') => app.open_prompt(PromptKind::ImportAutoEq, ""),
+        KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Char('0') => {
+            let step: i32 = match code {
+                KeyCode::Up => 1,
+                KeyCode::Down => -1,
+                KeyCode::PageUp => 6,
+                KeyCode::PageDown => -6,
+                _ => 0,
+            };
+            let filter = &mut app.settings.eq.filters[app.eq_sel];
+            if step == 0 {
+                filter.gain = 0.0;
+            } else {
+                match app.eq_field {
+                    0 => {
+                        filter.kind = cycle(
+                            &[FilterKind::Peak, FilterKind::LowShelf, FilterKind::HighShelf],
+                            filter.kind,
+                            step.signum(),
+                        )
+                    }
+                    1 => filter.hz = (filter.hz * 2.0_f32.powf(step as f32 / 12.0)).round(),
+                    2 => filter.gain += step as f32 * GAIN_STEP_DB,
+                    _ => filter.q = (filter.q + step as f32 * 0.1).max(0.1),
+                }
+            }
+            filter.sanitize();
+            app.settings.eq.headphone_profile = None;
+            app.eq_changed();
+        }
+        KeyCode::Char('[' | ']') => {
+            let step = if code == KeyCode::Char('[') { -0.5 } else { 0.5 };
+            let eq = &mut app.settings.eq;
+            eq.parametric_preamp = (eq.parametric_preamp + step).clamp(-24.0, 12.0);
+            app.eq_changed();
+        }
+        KeyCode::Char('r') => {
+            let eq = &mut app.settings.eq;
+            eq.filters = crate::audio::eq::graphic_filters(&[0.0; BAND_COUNT]);
+            eq.parametric_preamp = 0.0;
+            eq.headphone_profile = None;
+            app.eq_changed();
+        }
+        KeyCode::Char('w' | 'x' | ',' | '.' | '<' | '>') => {}
+        _ => return false,
+    }
+    true
 }

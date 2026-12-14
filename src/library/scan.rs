@@ -182,7 +182,7 @@ pub fn read_track(path: &Path) -> Result<Track> {
                 path: path.to_path_buf(),
                 title: stem,
                 duration: d.info.duration_secs.unwrap_or(0.0),
-                sample_rate: d.info.sample_rate,
+                sample_rate: d.info.dsd_rate.unwrap_or(d.info.sample_rate),
                 bits: d.info.bits_per_sample.unwrap_or(0),
                 channels: d.info.channels as u32,
                 codec: d.info.codec.clone(),

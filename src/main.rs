@@ -35,6 +35,7 @@ fn cli_help() -> String {
   xx-player --gen-test-media <dir>      {}
   xx-player --check-playback <file>...  {}
   xx-player --list-devices              {}
+  xx-player --licenses
 
 XX_PLAYER_HOME {}",
         t("cli_about"),
@@ -66,6 +67,10 @@ fn real_main() -> Result<()> {
             }
             "-V" | "--version" => {
                 println!("xx-player {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--licenses" => {
+                print!("AutoEQ profiles\n\n{}", include_str!("../profiles/autoeq/LICENSE"));
                 return Ok(());
             }
             "--mini" => mini = true,

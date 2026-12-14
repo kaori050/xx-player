@@ -65,6 +65,34 @@ fn position(frame: &str, text: &str) -> (u16, u16) {
 }
 
 #[test]
+fn cassette_visualizer_and_parametric_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('o'));
+    key(&mut app, KeyCode::Char('o'));
+    assert_eq!(app.settings.appearance.layout, crate::config::LayoutStyle::Cassette);
+    assert!(render(&mut app, 110, 28).contains("TYPE I"));
+    key(&mut app, KeyCode::F(4));
+    assert_eq!(app.screen, Screen::Visualizer);
+    assert!(render(&mut app, 96, 25).contains("Spectrum"));
+    key(&mut app, KeyCode::Tab);
+    assert!(render(&mut app, 96, 25).contains("Waveform"));
+    key(&mut app, KeyCode::Tab);
+    assert!(render(&mut app, 96, 25).contains("Track spectrogram"));
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('e'));
+    key(&mut app, KeyCode::F(7));
+    assert!(render(&mut app, 96, 25).contains("Sennheiser HD 600"));
+    let old = app.settings.eq.filters[app.eq_sel];
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Up);
+    assert!(app.settings.eq.filters[app.eq_sel].hz > old.hz);
+    key(&mut app, KeyCode::F(6));
+    assert!(!app.settings.eq.parametric);
+}
+
+#[test]
 fn playback_bar_shows_track_title_only_when_info_does_not() {
     use super::acceptance::wait_for;
     use crate::app::NarrowTab;
@@ -856,6 +884,7 @@ fn all_color_layout_combinations_render() {
                     LayoutStyle::Hifi => assert!(s.contains("XX-90") && s.contains("┏━┓"), "{s}"),
                     LayoutStyle::Vinyl => assert!(s.contains("Винил"), "{s}"),
                     LayoutStyle::Minimal => assert!(!s.contains("Винил") && !s.contains("XX-90")),
+                    LayoutStyle::Cassette => assert!(s.contains("Кассетная дека")),
                 }
             }
         }

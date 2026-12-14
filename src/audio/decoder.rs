@@ -21,11 +21,13 @@ pub struct SourceInfo {
     pub channels: usize,
     pub sample_format: String,
     pub duration_secs: Option<f64>,
+    pub dsd_rate: Option<u32>,
 }
 
 pub struct Decoder {
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
+    format: Option<Box<dyn FormatReader>>,
+    decoder: Option<Box<dyn AudioDecoder>>,
+    dsd: Option<super::dsd::Dsd>,
     track_id: u32,
     time_base: Option<TimeBase>,
     pub info: SourceInfo,
@@ -71,6 +73,41 @@ impl Decoder {
     pub fn open(path: &Path) -> Result<Self> {
         let segment = crate::library::cue::Segment::parse(path);
         let path = crate::library::cue::source(path);
+        if super::dsd::is_dsd(path) {
+            anyhow::ensure!(segment.is_none(), "CUE segments are only supported for FLAC");
+            let dsd = super::dsd::Dsd::open(path)?;
+            let info = SourceInfo {
+                codec: path
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_uppercase(),
+                sample_rate: dsd.rate / 16,
+                bits_per_sample: Some(1),
+                channels: dsd.channels,
+                sample_format: "DSD".into(),
+                duration_secs: Some(dsd.duration()),
+                dsd_rate: Some(dsd.rate),
+            };
+            return Ok(Self {
+                format: None,
+                decoder: None,
+                dsd: Some(dsd),
+                track_id: 0,
+                time_base: None,
+                info,
+                buf: Vec::with_capacity(8192),
+                exact_bits: None,
+                pcm: Vec::new(),
+                last_pts_secs: 0.0,
+                skip_frames: 0,
+                start_frame: 0,
+                segment_frames: None,
+                remaining: None,
+                eof: false,
+                decode_errors: 0,
+            });
+        }
         let file = File::open(path).with_context(|| format!("не удалось открыть {}", path.display()))?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
@@ -107,12 +144,14 @@ impl Decoder {
             channels,
             sample_format: params.sample_format.map(|f| format!("{f:?}")).unwrap_or_default(),
             duration_secs,
+            dsd_rate: None,
         };
         let track_frames = track.num_frames;
         let mut result = Self {
             track_id: track.id,
-            format,
-            decoder,
+            format: Some(format),
+            decoder: Some(decoder),
+            dsd: None,
             time_base,
             info,
             buf: Vec::with_capacity(8192),
@@ -150,7 +189,11 @@ impl Decoder {
     /// Проверяем идентификатор кодека, а не расширение или название контейнера.
     pub fn require_exact_pcm(&mut self) -> Result<u32> {
         use symphonia::core::codecs::audio::well_known::*;
-        let params = self.decoder.codec_params();
+        let params = self
+            .decoder
+            .as_ref()
+            .context("DSD requires DoP for exact output")?
+            .codec_params();
         let bits = match params.codec {
             CODEC_ID_FLAC | CODEC_ID_ALAC => params.bits_per_sample.or(self.info.bits_per_sample),
             CODEC_ID_PCM_S16LE | CODEC_ID_PCM_S16BE => Some(16),
@@ -168,6 +211,11 @@ impl Decoder {
         Ok(bits)
     }
 
+    pub fn set_dop(&mut self) -> Result<u32> {
+        self.dsd.as_mut().context("DoP requires a DSD file")?.set_dop();
+        Ok(24)
+    }
+
     fn ts_to_secs(&self, ts: Timestamp) -> f64 {
         match self.time_base {
             Some(tb) => tb.calc_time_saturating(ts).as_secs_f64(),
@@ -177,11 +225,14 @@ impl Decoder {
 
     /// Следующий блок interleaved f32 в каналах исходника. `None` — конец файла.
     pub fn next_block(&mut self) -> Result<Option<&[f32]>> {
+        if let Some(dsd) = &mut self.dsd {
+            return Ok(dsd.decode(&mut self.buf)?.then_some(&self.buf));
+        }
         if self.eof || self.remaining == Some(0) {
             return Ok(None);
         }
         loop {
-            let packet = match self.format.next_packet() {
+            let packet = match self.format.as_mut().context("Missing audio reader")?.next_packet() {
                 Ok(Some(p)) => p,
                 Ok(None) => {
                     self.eof = true;
@@ -202,7 +253,7 @@ impl Decoder {
                 continue;
             }
             let pts = self.ts_to_secs(packet.pts);
-            match self.decoder.decode(&packet) {
+            match self.decoder.as_mut().context("Missing audio decoder")?.decode(&packet) {
                 Ok(audio) => {
                     let n = audio.samples_interleaved();
                     if n == 0 {
@@ -262,11 +313,16 @@ impl Decoder {
 
     /// Перемотка. Возвращает фактическую позицию в секундах.
     pub fn seek(&mut self, secs: f64) -> Result<f64> {
+        if let Some(dsd) = &mut self.dsd {
+            return dsd.seek(secs);
+        }
         let rate = self.info.sample_rate as f64;
         let secs = secs.max(0.0) + self.start_frame as f64 / rate;
         let time = Time::try_from_secs_f64(secs).unwrap_or(Time::ZERO);
         let seeked = self
             .format
+            .as_mut()
+            .context("Missing audio reader")?
             .seek(
                 SeekMode::Accurate,
                 SeekTo::Time {
@@ -275,7 +331,7 @@ impl Decoder {
                 },
             )
             .map_err(|e| anyhow!("перемотка не удалась: {e}"))?;
-        self.decoder.reset();
+        self.decoder.as_mut().context("Missing audio decoder")?.reset();
         self.eof = false;
         let actual = self.ts_to_secs(seeked.actual_ts);
         // После освобождения WASAPI на паузе не проигрывать начало пакета повторно.

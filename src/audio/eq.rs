@@ -5,6 +5,7 @@
 //!   пересчёт коэффициентов при смене частоты, плавный crossfade при изменении.
 //! * Функции АЧХ — для кривой и автопредусиления (вызываются вне аудиопотока).
 
+use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -14,6 +15,107 @@ pub const GAIN_MIN_DB: f32 = -12.0;
 pub const GAIN_MAX_DB: f32 = 12.0;
 pub const GAIN_STEP_DB: f32 = 0.5;
 pub const Q: f64 = 1.41;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum FilterKind {
+    #[default]
+    Peak,
+    LowShelf,
+    HighShelf,
+}
+
+impl FilterKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Peak => "PK",
+            Self::LowShelf => "LS",
+            Self::HighShelf => "HS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Filter {
+    pub hz: f32,
+    pub gain: f32,
+    pub q: f32,
+    pub kind: FilterKind,
+}
+
+impl Filter {
+    pub fn sanitize(&mut self) {
+        self.hz = if self.hz.is_finite() {
+            self.hz.clamp(20.0, 20_000.0)
+        } else {
+            1_000.0
+        };
+        self.gain = if self.gain.is_finite() {
+            self.gain.clamp(-24.0, 24.0)
+        } else {
+            0.0
+        };
+        self.q = if self.q.is_finite() {
+            self.q.clamp(0.1, 12.0)
+        } else {
+            Q as f32
+        };
+    }
+
+    pub fn coefficients(self, rate: u32) -> Coeffs {
+        let fs = rate as f64;
+        let hz = self.hz as f64;
+        let gain = self.gain as f64;
+        let q = self.q as f64;
+        if gain.abs() < 1e-6 || hz <= 0.0 || hz >= fs / 2.0 || q <= 0.0 {
+            return Coeffs::IDENTITY;
+        }
+        if self.kind == FilterKind::Peak {
+            return Coeffs::peaking(hz, gain, q, fs);
+        }
+        let a = 10f64.powf(gain / 40.0);
+        let (sin, cos) = (2.0 * PI * hz / fs).sin_cos();
+        let s = a.sqrt() * sin / q;
+        let p = a + 1.0;
+        let m = a - 1.0;
+        let (b0, b1, b2, a0, a1, a2) = if self.kind == FilterKind::LowShelf {
+            (
+                a * (p - m * cos + s),
+                2.0 * a * (m - p * cos),
+                a * (p - m * cos - s),
+                p + m * cos + s,
+                -2.0 * (m + p * cos),
+                p + m * cos - s,
+            )
+        } else {
+            (
+                a * (p + m * cos + s),
+                -2.0 * a * (m + p * cos),
+                a * (p + m * cos - s),
+                p - m * cos + s,
+                2.0 * (m - p * cos),
+                p - m * cos - s,
+            )
+        };
+        Coeffs {
+            b0: (b0 / a0) as f32,
+            b1: (b1 / a0) as f32,
+            b2: (b2 / a0) as f32,
+            a1: (a1 / a0) as f32,
+            a2: (a2 / a0) as f32,
+        }
+    }
+}
+
+pub fn graphic_filters(gains: &[f32; BAND_COUNT]) -> [Filter; BAND_COUNT] {
+    std::array::from_fn(|i| Filter {
+        hz: BAND_HZ[i] as f32,
+        gain: gains[i],
+        q: Q as f32,
+        kind: FilterKind::Peak,
+    })
+}
 /// Запас автопредусиления над максимумом суммарной АЧХ.
 pub const AUTO_PREAMP_HEADROOM_DB: f32 = 0.5;
 /// Максимум каналов, для которых заранее выделено состояние фильтров.
@@ -182,6 +284,26 @@ pub fn auto_preamp_db(gains_db: &[f32; BAND_COUNT], fs: u32) -> f32 {
     }
 }
 
+pub fn parametric_preamp_db(filters: &[Filter; BAND_COUNT], rate: u32) -> f32 {
+    let fs = rate as f64;
+    let hi = (fs * 0.49).min(20_000.0);
+    if hi <= 20.0 {
+        return 0.0;
+    }
+    let coeffs = filters.map(|f| f.coefficients(rate));
+    let response = |hz| coeffs.iter().map(|c| c.magnitude_db(hz, fs)).sum::<f64>();
+    let max = (0..400)
+        .map(|i| 20.0 * (hi / 20.0).powf(f64::from(i) / 399.0))
+        .chain(filters.iter().map(|f| (f.hz as f64).min(hi)))
+        .map(response)
+        .fold(0.0, f64::max) as f32;
+    if max > 0.0 {
+        -(max + AUTO_PREAMP_HEADROOM_DB)
+    } else {
+        0.0
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Общие параметры (UI → аудио-callback) без блокировок.
 // ---------------------------------------------------------------------------
@@ -189,6 +311,9 @@ pub fn auto_preamp_db(gains_db: &[f32; BAND_COUNT], fs: u32) -> f32 {
 pub struct EqParams {
     pub enabled: AtomicBool,
     gains: [AtomicU32; BAND_COUNT],
+    frequencies: [AtomicU32; BAND_COUNT],
+    quality: [AtomicU32; BAND_COUNT],
+    kinds: [AtomicU32; BAND_COUNT],
     /// Увеличивается при любом изменении — callback замечает и делает crossfade.
     pub version: AtomicU64,
 }
@@ -198,21 +323,52 @@ impl Default for EqParams {
         Self {
             enabled: AtomicBool::new(true),
             gains: std::array::from_fn(|_| AtomicU32::new(0f32.to_bits())),
-            version: AtomicU64::new(1),
+            frequencies: BAND_HZ.map(|hz| AtomicU32::new((hz as f32).to_bits())),
+            quality: std::array::from_fn(|_| AtomicU32::new((Q as f32).to_bits())),
+            kinds: std::array::from_fn(|_| AtomicU32::new(0)),
+            version: AtomicU64::new(0),
         }
     }
 }
 
 impl EqParams {
+    #[cfg(test)]
     pub fn set(&self, enabled: bool, gains: &[f32; BAND_COUNT]) {
-        self.enabled.store(enabled, Ordering::Relaxed);
-        for (a, g) in self.gains.iter().zip(gains) {
-            a.store(g.to_bits(), Ordering::Relaxed);
-        }
-        self.version.fetch_add(1, Ordering::Release);
+        self.set_filters(enabled, &graphic_filters(gains));
     }
+    pub fn set_filters(&self, enabled: bool, filters: &[Filter; BAND_COUNT]) {
+        // The UI is the sole writer. An odd version marks an in-progress write.
+        self.version.fetch_add(1, Ordering::SeqCst);
+        self.enabled.store(enabled, Ordering::SeqCst);
+        for (i, f) in filters.iter().enumerate() {
+            self.gains[i].store(f.gain.to_bits(), Ordering::SeqCst);
+            self.frequencies[i].store(f.hz.to_bits(), Ordering::SeqCst);
+            self.quality[i].store(f.q.to_bits(), Ordering::SeqCst);
+            self.kinds[i].store(f.kind as u32, Ordering::SeqCst);
+        }
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+    #[cfg(test)]
     pub fn gains(&self) -> [f32; BAND_COUNT] {
         std::array::from_fn(|i| f32::from_bits(self.gains[i].load(Ordering::Relaxed)))
+    }
+    fn snapshot(&self) -> Option<(u64, bool, [Filter; BAND_COUNT])> {
+        let version = self.version.load(Ordering::SeqCst);
+        if !version.is_multiple_of(2) {
+            return None;
+        }
+        let enabled = self.enabled.load(Ordering::SeqCst);
+        let filters = std::array::from_fn(|i| Filter {
+            hz: f32::from_bits(self.frequencies[i].load(Ordering::SeqCst)),
+            gain: f32::from_bits(self.gains[i].load(Ordering::SeqCst)),
+            q: f32::from_bits(self.quality[i].load(Ordering::SeqCst)),
+            kind: match self.kinds[i].load(Ordering::SeqCst) {
+                1 => FilterKind::LowShelf,
+                2 => FilterKind::HighShelf,
+                _ => FilterKind::Peak,
+            },
+        });
+        (self.version.load(Ordering::SeqCst) == version).then_some((version, enabled, filters))
     }
 }
 
@@ -244,15 +400,14 @@ impl Cascade {
         }
     }
 
-    fn configure(&mut self, gains: &[f32; BAND_COUNT], enabled: bool, fs: u32) {
+    fn configure(&mut self, filters: &[Filter; BAND_COUNT], enabled: bool, fs: u32) {
         for i in 0..BAND_COUNT {
-            let on = enabled && band_active(i, fs) && gains[i].abs() > 1e-6;
-            self.active[i] = on;
-            self.coeffs[i] = if on {
-                Coeffs::peaking(BAND_HZ[i] as f64, gains[i] as f64, Q, fs as f64)
+            self.coeffs[i] = if enabled {
+                filters[i].coefficients(fs)
             } else {
                 Coeffs::IDENTITY
             };
+            self.active[i] = self.coeffs[i] != Coeffs::IDENTITY;
         }
         self.identity = !self.active.iter().any(|&a| a);
     }
@@ -310,13 +465,12 @@ impl EqProcessor {
 
     /// Применить параметры мгновенно (при старте потока / смене частоты).
     pub fn configure_now(&mut self, params: &EqParams) {
-        let v = params.version.load(Ordering::Acquire);
-        let g = params.gains();
-        let en = params.enabled.load(Ordering::Relaxed);
-        self.current.configure(&g, en, self.sample_rate);
-        self.current.reset_state();
-        self.fading = false;
-        self.seen_version = v;
+        if let Some((version, enabled, filters)) = params.snapshot() {
+            self.current.configure(&filters, enabled, self.sample_rate);
+            self.current.reset_state();
+            self.fading = false;
+            self.seen_version = version;
+        }
     }
 
     pub fn reset(&mut self) {
@@ -333,18 +487,16 @@ impl EqProcessor {
     /// Обработать interleaved-блок на месте.
     pub fn process(&mut self, buf: &mut [f32], channels: usize, params: &EqParams) {
         let channels = channels.clamp(1, MAX_CHANNELS);
-        if !self.fading {
-            let v = params.version.load(Ordering::Acquire);
-            if v != self.seen_version {
-                self.seen_version = v;
-                let g = params.gains();
-                let en = params.enabled.load(Ordering::Relaxed);
-                // Новый каскад стартует с состоянием старого — меньше переходных процессов.
-                self.next.state = self.current.state;
-                self.next.configure(&g, en, self.sample_rate);
-                self.fade_pos = 0;
-                self.fading = true;
-            }
+        if !self.fading
+            && params.version.load(Ordering::Acquire) != self.seen_version
+            && let Some((version, enabled, filters)) = params.snapshot()
+        {
+            self.seen_version = version;
+            // Состояние задержек зависит от коэффициентов и не переносится между каскадами.
+            self.next.configure(&filters, enabled, self.sample_rate);
+            self.next.reset_state();
+            self.fade_pos = 0;
+            self.fading = true;
         }
         if !self.fading {
             if self.current.identity {

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
 
+use super::dsd::{DOP_SILENCE, dop_sample};
 use super::eq::{EqParams, EqProcessor};
 
 /// f32 в атомике.
@@ -48,6 +49,7 @@ pub struct Shared {
     pub volume: AtomicF32,
     pub direct: AtomicBool,
     pub limiter: AtomicBool,
+    pub crossfeed: AtomicF32,
     /// Предусиление DSP в дБ: ReplayGain + ручное + авто (считается вне callback).
     pub pre_gain_db: AtomicF32,
     pub next_gain_db: AtomicF32,
@@ -84,6 +86,7 @@ impl Default for Shared {
             volume: AtomicF32::new(0.8),
             direct: AtomicBool::new(false),
             limiter: AtomicBool::new(true),
+            crossfeed: AtomicF32::new(0.0),
             pre_gain_db: AtomicF32::new(0.0),
             next_gain_db: AtomicF32::new(0.0),
             boundary: AtomicU8::new(EMPTY),
@@ -184,10 +187,15 @@ pub struct CallbackState {
     pub channels: usize,
     /// Фиксируется при создании потока, чтобы смена настроек не затронула уже открытый вывод.
     pub(super) bit_perfect: bool,
+    pub(super) dop: bool,
+    dop_phase: bool,
     seen_flush: u64,
     gain: f32,
     pause_gain: f32,
     pause_step: f32,
+    crossfeed_low: [f32; 2],
+    crossfeed_alpha: f32,
+    crossfeed_mix: f32,
 }
 
 pub const SCRATCH_FRAMES: usize = 8192;
@@ -215,11 +223,16 @@ impl CallbackState {
             mono: vec![0.0; SCRATCH_FRAMES],
             channels: channels.max(1),
             bit_perfect: false,
+            dop: false,
+            dop_phase: false,
             seen_flush,
             gain: 1.0,
             pause_gain: if paused { 0.0 } else { 1.0 },
             // ~10 мс плавного входа/выхода из паузы.
             pause_step: 1.0 / (0.010 * sample_rate.max(1) as f32),
+            crossfeed_low: [0.0; 2],
+            crossfeed_alpha: 1.0 - (-std::f32::consts::TAU * 700.0 / sample_rate.max(1) as f32).exp(),
+            crossfeed_mix: 0.0,
             shared,
         }
     }
@@ -238,6 +251,7 @@ impl CallbackState {
             sh.boundary.store(EMPTY, Ordering::Release);
             self.eq.reset();
             self.limiter.reset();
+            self.crossfeed_low = [0.0; 2];
             sh.frames_played.store(0, Ordering::Relaxed);
             self.seen_flush = flush_id;
             sh.flush_ack.store(flush_id, Ordering::Release);
@@ -248,6 +262,10 @@ impl CallbackState {
         }
 
         let paused = sh.paused.load(Ordering::Relaxed);
+        if self.dop {
+            self.render_dop(out, paused);
+            return;
+        }
         if paused && (self.bit_perfect || self.pause_gain <= 0.0) {
             out.fill(0.0);
             return;
@@ -306,6 +324,25 @@ impl CallbackState {
                 }
                 self.gain = target_gain;
                 self.eq.process(block, ch, &sh.eq);
+                if ch == 2 {
+                    let mix = sh.crossfeed.load();
+                    if mix > 0.0 || self.crossfeed_mix > 0.0 {
+                        let step = (mix - self.crossfeed_mix) / (block.len() / 2).max(1) as f32;
+                        for frame in block.as_chunks_mut::<2>().0 {
+                            self.crossfeed_mix += step;
+                            for (low, &sample) in self.crossfeed_low.iter_mut().zip(frame.iter()) {
+                                *low += self.crossfeed_alpha * (sample - *low);
+                            }
+                            let side = (self.crossfeed_low[0] - self.crossfeed_low[1]) * self.crossfeed_mix;
+                            frame[0] -= side;
+                            frame[1] += side;
+                        }
+                        self.crossfeed_mix = mix;
+                        if mix == 0.0 {
+                            self.crossfeed_low = [0.0; 2];
+                        }
+                    }
+                }
                 if sh.limiter.load(Ordering::Relaxed) {
                     let g = self.limiter.process(block, ch);
                     sh.limiter_gr_db.store((-lin_to_db(g)).max(0.0));
@@ -362,6 +399,31 @@ impl CallbackState {
             offset += len;
         }
     }
+
+    fn render_dop(&mut self, out: &mut [f32], paused: bool) {
+        let channels = self.channels;
+        let frames = out.len() / channels;
+        let queued_frames = if paused {
+            0
+        } else {
+            (self.cons.occupied_len() / channels).min(frames)
+        };
+        let got = self.cons.pop_slice(&mut out[..queued_frames * channels]);
+        out[got..].fill(f32::from(DOP_SILENCE));
+        // Markers belong to the carrier, so a pause, flush, or underrun cannot reset their phase.
+        for frame in out.chunks_mut(channels) {
+            for sample in frame {
+                *sample = dop_sample(*sample as u16, self.dop_phase);
+            }
+            self.dop_phase = !self.dop_phase;
+        }
+        self.shared
+            .frames_played
+            .fetch_add((got / channels) as u64, Ordering::Relaxed);
+        if !paused && got < out.len() {
+            self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -398,6 +460,41 @@ mod tests {
         assert_eq!(sh.frames_played.load(Ordering::Relaxed), 2);
         assert_eq!(sh.base_pos.load(Ordering::Relaxed), 0);
         assert_eq!(sh.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn crossfeed_blends_low_frequencies_only_in_dsp_mode() {
+        let (mut prod, mut cb, _, sh) = setup(2);
+        sh.crossfeed.store(0.32);
+        let input = [0.5, 0.0].repeat(512);
+        let mut output = vec![0.0; input.len()];
+        prod.push_slice(&input);
+        cb.render(&mut output);
+        assert!(output[output.len() - 1] > 0.1);
+        sh.direct.store(true, Ordering::Relaxed);
+        prod.push_slice(&input);
+        cb.render(&mut output);
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn dop_sends_alternating_silence_on_pause_and_underrun() {
+        let (mut prod, mut cb, analysis, sh) = setup(2);
+        cb.dop = true;
+        sh.paused.store(true, Ordering::Relaxed);
+        prod.push_slice(&[0x1234 as f32, 0x5678 as f32]);
+        let mut pause = [0.0; 2];
+        cb.render(&mut pause);
+        assert_eq!(pause, [dop_sample(DOP_SILENCE, false); 2]);
+        assert_eq!(sh.frames_played.load(Ordering::Relaxed), 0);
+        sh.paused.store(false, Ordering::Relaxed);
+        let mut resumed = [0.0; 4];
+        cb.render(&mut resumed);
+        assert_eq!(&resumed[..2], &[dop_sample(0x1234, true), dop_sample(0x5678, true)]);
+        assert_eq!(&resumed[2..], &[dop_sample(DOP_SILENCE, false); 2]);
+        assert_eq!(sh.frames_played.load(Ordering::Relaxed), 1);
+        assert_eq!(sh.underruns.load(Ordering::Relaxed), 1);
+        assert_eq!(analysis.occupied_len(), 0);
     }
 
     #[test]

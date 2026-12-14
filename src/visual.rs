@@ -2,7 +2,10 @@
 //! FFT с окном Hann, логарифмические полосы, ограничение частоты кадров,
 //! плавное отпускание столбцов. Отдельно — генератор деморежима (без звука).
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
@@ -138,6 +141,112 @@ impl Analyzer {
     pub fn peaks(&self) -> &[f32] {
         &self.peaks
     }
+
+    pub fn waveform(&self, column: usize, width: usize) -> f32 {
+        let span = self.filled.min(2048);
+        if span == 0 || width < 2 {
+            return 0.0;
+        }
+        let first = (self.write + FFT_SIZE - span) % FFT_SIZE;
+        self.history[(first + column.min(width - 1) * (span - 1) / (width - 1)) % FFT_SIZE]
+    }
+}
+
+pub const SPECTROGRAM_COLUMNS: usize = 160;
+pub const SPECTROGRAM_BANDS: usize = 56;
+
+pub struct Spectrogram {
+    pub columns: Vec<Vec<f32>>,
+    pub duration: f64,
+}
+
+#[derive(Default)]
+pub struct TrackSpectrogram {
+    path: Option<PathBuf>,
+    cancel: Option<Arc<AtomicBool>>,
+    pending: Option<Receiver<anyhow::Result<Spectrogram>>>,
+    pub result: Option<anyhow::Result<Spectrogram>>,
+}
+
+impl Drop for TrackSpectrogram {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl TrackSpectrogram {
+    pub fn has_track(&self) -> bool {
+        self.path.is_some()
+    }
+
+    pub fn update(&mut self, track: Option<&Path>) -> bool {
+        if self.path.as_deref() != track {
+            *self = Self::default();
+            if let Some(path) = track {
+                let path = path.to_path_buf();
+                self.path = Some(path.clone());
+                let (tx, rx) = sync_channel(1);
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.cancel = Some(cancel.clone());
+                match std::thread::Builder::new()
+                    .name("xx-spectrogram".into())
+                    .spawn(move || {
+                        let _ = tx.send(analyze_track(&path, &cancel));
+                    }) {
+                    Ok(_) => self.pending = Some(rx),
+                    Err(err) => self.result = Some(Err(err.into())),
+                }
+            }
+            return true;
+        }
+        if let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Ok(result) => self.result = Some(result),
+                Err(TryRecvError::Disconnected) => self.result = Some(Err(anyhow::anyhow!("Analysis worker stopped"))),
+                Err(TryRecvError::Empty) => return false,
+            }
+            self.pending = None;
+            return true;
+        }
+        false
+    }
+}
+
+fn analyze_track(path: &Path, cancel: &AtomicBool) -> anyhow::Result<Spectrogram> {
+    let mut decoder = crate::audio::decoder::Decoder::open(path)?;
+    let rate = decoder.info.sample_rate;
+    let channels = decoder.info.channels;
+    let duration = decoder
+        .info
+        .duration_secs
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .ok_or_else(|| anyhow::anyhow!("Track duration is unknown"))?;
+    anyhow::ensure!(rate > 0 && channels > 0, "Invalid audio format");
+    let mut analyzer = Analyzer::new();
+    let mut mono = Vec::with_capacity(FFT_SIZE);
+    let mut columns = Vec::with_capacity(SPECTROGRAM_COLUMNS);
+    let window_seconds = FFT_SIZE as f64 / rate as f64;
+    for x in 0..SPECTROGRAM_COLUMNS {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Analysis canceled");
+        let seconds = duration * (x as f64 + 0.5) / SPECTROGRAM_COLUMNS as f64;
+        decoder.seek((seconds - window_seconds * 0.5).clamp(0.0, (duration - window_seconds).max(0.0)))?;
+        mono.clear();
+        while mono.len() < FFT_SIZE {
+            let Some(block) = decoder.next_block()? else { break };
+            mono.extend(
+                block
+                    .chunks_exact(channels)
+                    .take(FFT_SIZE - mono.len())
+                    .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+            );
+        }
+        analyzer.clear();
+        analyzer.push(&mono);
+        columns.push(analyzer.compute(rate, SPECTROGRAM_BANDS));
+    }
+    Ok(Spectrogram { columns, duration })
 }
 
 /// Деморежим: декоративная анимация без файла и без звука.
@@ -208,4 +317,20 @@ mod tests {
             }
         }
     }
+}
+#[test]
+fn offline_spectrogram_detects_the_test_tone() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tone.wav");
+    crate::testgen::write_wav_sine(&file, 44_100, 16, 2, 0.5, 440.0).unwrap();
+    let result = analyze_track(&file, &AtomicBool::new(false)).unwrap();
+    let edges = Analyzer::band_edges(44_100, SPECTROGRAM_BANDS);
+    let peak = result.columns[50]
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .unwrap()
+        .0;
+    assert!(edges[peak] < 480.0 && edges[peak + 1] > 400.0);
+    assert!((result.duration - 0.5).abs() < 0.01);
 }

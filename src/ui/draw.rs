@@ -32,7 +32,7 @@ use crate::visual;
 
 pub const NARROW_WIDTH: u16 = 80;
 
-fn block(title: &str) -> Block<'static> {
+pub(super) fn block(title: &str) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -98,6 +98,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Screen::Eq => draw_eq(f, app, area),
         Screen::Help => draw_help(f, app, area),
         Screen::Diagnostics => draw_diagnostics(f, app, area),
+        Screen::Visualizer => super::visualizer::draw(f, app, area),
         Screen::Main => draw_main(f, app, area),
         Screen::Lyrics => draw_lyrics(f, app, area),
     }
@@ -360,10 +361,11 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect) -> bool {
         LayoutStyle::Vinyl => draw_info_vinyl(f, app, area),
         LayoutStyle::Hifi => draw_info_hifi(f, app, area),
         LayoutStyle::Minimal => draw_info_minimal(f, app, area),
+        LayoutStyle::Cassette => super::visualizer::cassette(f, app, area),
     }
 }
 
-fn spectrum(f: &mut Frame, app: &mut App, area: Rect) {
+pub(super) fn spectrum(f: &mut Frame, app: &mut App, area: Rect) {
     if area.height >= 2 {
         app.update_visual();
         let bars = app.analyzer.bars.clone();
@@ -607,7 +609,9 @@ fn draw_info_hifi(f: &mut Frame, app: &mut App, area: Rect) -> bool {
         .as_ref()
         .map(|t| format!("TRK {:02}", t.track_no))
         .unwrap_or_else(|| "TRK --".into());
-    let mode = if app.settings.bit_perfect {
+    let mode = if app.dop_active() {
+        "DoP"
+    } else if app.settings.bit_perfect {
         "BIT-PERFECT"
     } else if app.settings.output_mode == OutputMode::Direct {
         "DIRECT"
@@ -709,7 +713,7 @@ pub fn source_line(app: &App) -> String {
                 "{} {}{} Hz · {} {}",
                 s.codec,
                 bits,
-                s.sample_rate,
+                s.dsd_rate.unwrap_or(s.sample_rate),
                 s.channels,
                 app.t("ch")
             )
@@ -724,9 +728,12 @@ pub fn output_line(app: &App) -> String {
             use crate::audio::output::Access;
             let mode = match o.access {
                 #[cfg(windows)]
-                Access::Exclusive if o.exact_bits.is_some() => "Bit-perfect · Exclusive · ",
+                Access::Exclusive if o.sample_format.starts_with("DoP ") => "Exclusive · ",
                 #[cfg(windows)]
+                Access::Exclusive if o.exact_bits.is_some() => "Bit-perfect · Exclusive · ",
                 Access::Exclusive => "Exclusive · ",
+                #[cfg(all(windows, feature = "asio"))]
+                Access::Asio => "ASIO · ",
                 Access::Shared => "Shared · ",
                 Access::Other => "",
             };
@@ -853,7 +860,9 @@ fn draw_controls(f: &mut Frame, app: &mut App, row: Rect, title: Option<&str>) {
         33.. if title.is_none() => 11,
         _ => 0,
     };
-    let mode = if app.settings.bit_perfect {
+    let mode = if app.dop_active() {
+        "DoP"
+    } else if app.settings.bit_perfect {
         "Bit-perfect"
     } else if app.settings.output_mode == OutputMode::Direct {
         "Direct"
@@ -1029,7 +1038,7 @@ fn transport_title(app: &App) -> String {
     }
 }
 
-fn draw_transport(f: &mut Frame, app: &mut App, area: Rect, show_title: bool) {
+pub(super) fn draw_transport(f: &mut Frame, app: &mut App, area: Rect, show_title: bool) {
     let title = show_title.then(|| transport_title(app));
     // In a narrow panel the title fits better in the top border.
     let narrow = area.width < 43;
@@ -1301,6 +1310,10 @@ fn draw_mini(f: &mut Frame, app: &mut App, area: Rect, demo: bool) {
 // ---------------------------------------------------------------- EQ
 
 fn draw_eq(f: &mut Frame, app: &mut App, area: Rect) {
+    if app.settings.eq.parametric {
+        draw_parametric_eq(f, app, area);
+        return;
+    }
     let fs = app.dsp_rate();
     let eqs = app.settings.eq.clone();
     let direct = app.settings.bit_perfect || app.settings.output_mode == OutputMode::Direct;
@@ -1504,9 +1517,13 @@ fn draw_eq(f: &mut Frame, app: &mut App, area: Rect) {
     ];
     f.render_widget(Paragraph::new(info), rows[2]);
     f.render_widget(
-        Paragraph::new(app.t("hint_eq"))
-            .style(Style::default().fg(th().dim))
-            .wrap(Wrap { trim: true }),
+        Paragraph::new(format!(
+            "{} · F6 {} · F7 AutoEQ",
+            app.t("hint_eq"),
+            app.t("parametric_eq")
+        ))
+        .style(Style::default().fg(th().dim))
+        .wrap(Wrap { trim: true }),
         rows[3],
     );
 }
@@ -1554,7 +1571,8 @@ fn setting_value(app: &App, item: SettingItem) -> String {
         #[cfg(windows)]
         SettingItem::BitPerfect => format!("{} · Enter", on_off(s.bit_perfect)),
         #[cfg(windows)]
-        SettingItem::WasapiExclusive => if s.bit_perfect || s.wasapi_exclusive {
+        SettingItem::DsdDop => format!("{} · Enter", on_off(s.dsd_dop)),
+        SettingItem::WasapiExclusive => if s.bit_perfect || s.prefer_exclusive() {
             "Exclusive"
         } else {
             "Shared"
@@ -1594,6 +1612,9 @@ fn setting_value(app: &App, item: SettingItem) -> String {
             ReplayGainMode::Album => format!("{} ({:+.1} dB)", app.t("rg_album"), app.rg_applied_db),
         },
         SettingItem::Limiter => on_off(s.limiter),
+        SettingItem::Crossfeed => app
+            .t(["off", "crossfeed_light", "crossfeed_medium", "crossfeed_strong"][s.crossfeed.min(3) as usize])
+            .into(),
         SettingItem::AutoPreamp => on_off(s.eq.auto_preamp),
         SettingItem::Filter => filter_label(app).into(),
         SettingItem::AutoScan => on_off(s.library.auto_scan),
@@ -1621,6 +1642,7 @@ fn setting_value(app: &App, item: SettingItem) -> String {
                 LayoutStyle::Vinyl => "layout_vinyl",
                 LayoutStyle::Hifi => "layout_hifi",
                 LayoutStyle::Minimal => "layout_minimal",
+                LayoutStyle::Cassette => "layout_cassette",
             })
             .into(),
         SettingItem::PlaybackAlignment | SettingItem::VolumeAlignment => {
@@ -1743,13 +1765,21 @@ fn setting_label(app: &App, item: SettingItem) -> String {
         SettingItem::Volume => "set_volume",
         SettingItem::Device => "set_device",
         SettingItem::Sleep => "sleep",
-        #[cfg(windows)]
-        SettingItem::WasapiExclusive => "set_wasapi",
+        SettingItem::WasapiExclusive => {
+            if cfg!(windows) {
+                "set_wasapi"
+            } else {
+                "set_exclusive"
+            }
+        }
         #[cfg(windows)]
         SettingItem::BitPerfect => "set_bit_perfect",
+        #[cfg(windows)]
+        SettingItem::DsdDop => return "DSD over PCM (DoP)".into(),
         SettingItem::Mode => "set_mode",
         SettingItem::ReplayGain => "set_replaygain",
         SettingItem::Limiter => "set_limiter",
+        SettingItem::Crossfeed => return "Crossfeed".into(),
         SettingItem::AutoPreamp => "auto_preamp",
         SettingItem::EqScreen => "equalizer",
         SettingItem::Filter => "set_filter",
@@ -1798,6 +1828,52 @@ fn setting_label(app: &App, item: SettingItem) -> String {
     app.t(key).to_string()
 }
 
+fn draw_parametric_eq(f: &mut Frame, app: &mut App, area: Rect) {
+    let eq = &app.settings.eq;
+    let t = th();
+    let name = eq.headphone_profile.as_deref().unwrap_or_default();
+    let bypass = !eq.enabled || app.volume_locked() || app.settings.output_mode == OutputMode::Direct;
+    let status = if bypass { app.t("bypass") } else { "" };
+    let title = format!("{}  {name}  {status}", app.t("parametric_eq"));
+    let panel = block(title.trim());
+    let inner = panel.inner(area);
+    f.render_widget(panel, area);
+    if inner.height < 5 || inner.width < 20 {
+        f.render_widget(Paragraph::new(app.t("too_small")), inner);
+        return;
+    }
+    let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).split(inner);
+    let height = rows[0].height as usize;
+    let start = (app.eq_sel + 1).saturating_sub(height);
+    for (row, (i, filter)) in eq.filters.iter().enumerate().skip(start).take(height).enumerate() {
+        let active = i == app.eq_sel;
+        let fields = [
+            format!(" {:>2} ", filter.kind.label()),
+            format!(" {:>5.0} Hz ", filter.hz),
+            format!(" {:+5.1} dB ", filter.gain),
+            format!(" Q {:>4.2} ", filter.q),
+        ];
+        let mut line = vec![Span::raw(format!("{:>2}  ", i + 1))];
+        line.extend(fields.into_iter().enumerate().map(|(field, text)| {
+            Span::styled(
+                text,
+                if active && field == app.eq_field {
+                    t.badge()
+                } else if active {
+                    t.sel()
+                } else {
+                    t.base()
+                },
+            )
+        }));
+        let area = Rect::new(rows[0].x, rows[0].y + row as u16, rows[0].width, 1);
+        f.render_widget(Paragraph::new(Line::from(line)), area);
+        app.mouse.add(area, Target::Band(i));
+    }
+    let footer = format!("Preamp {:+.1} dB   [ / ]\n{}", eq.parametric_preamp, app.t("peq_hint"));
+    f.render_widget(Paragraph::new(footer).style(Style::default().fg(t.dim)), rows[1]);
+}
+
 fn setting_note(app: &App, item: SettingItem) -> &'static str {
     match item {
         SettingItem::Mode => app.t("note_direct"),
@@ -1807,6 +1883,8 @@ fn setting_note(app: &App, item: SettingItem) -> &'static str {
         SettingItem::WasapiExclusive => app.t("note_wasapi"),
         #[cfg(windows)]
         SettingItem::BitPerfect => app.t("note_bit_perfect"),
+        #[cfg(windows)]
+        SettingItem::DsdDop => app.t("note_dop"),
         SettingItem::ReplayGain => app.t("note_rg"),
         SettingItem::Demo => app.t("note_demo"),
         SettingItem::Images => app.t("note_images"),
@@ -2339,6 +2417,7 @@ fn more_label(app: &App, m: MoreItem) -> &'static str {
         MoreItem::ImportFile => "more_import_file",
         MoreItem::RescanImport => "more_rescan_import",
         MoreItem::Diagnostics => "act_diagnostics",
+        MoreItem::Visualizer => "act_visualizer",
         MoreItem::Settings => "settings",
     })
 }

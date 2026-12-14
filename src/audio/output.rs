@@ -20,8 +20,9 @@ pub enum Access {
     #[default]
     Other,
     Shared,
-    #[cfg(windows)]
     Exclusive,
+    #[cfg(all(windows, feature = "asio"))]
+    Asio,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -122,6 +123,9 @@ pub enum Sink {
     Exclusive(super::exclusive::Stream),
     #[allow(dead_code)]
     Cpal(cpal::Stream),
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    CoreAudioExclusive(cpal::Stream, super::hog::HogMode),
     #[allow(dead_code)]
     Null(NullStream),
 }
@@ -137,8 +141,16 @@ pub fn list_devices() -> Vec<DeviceEntry> {
         Backend::NoDevice => return vec![],
         Backend::NullFixed(_) | Backend::Cpal => {}
     }
-    let host = cpal::default_host();
     let mut out = Vec::new();
+    append_devices(cpal::default_host(), false, &mut out);
+    #[cfg(all(windows, feature = "asio"))]
+    if let Ok(asio) = cpal::host_from_id(cpal::HostId::Asio) {
+        append_devices(asio, true, &mut out);
+    }
+    out
+}
+
+fn append_devices(host: cpal::Host, asio: bool, out: &mut Vec<DeviceEntry>) {
     if let Ok(devs) = host.output_devices() {
         for d in devs {
             let id = match d.id() {
@@ -149,10 +161,16 @@ pub fn list_devices() -> Vec<DeviceEntry> {
                 .description()
                 .map(|x| x.name().to_string())
                 .unwrap_or_else(|_| id.clone());
+            #[cfg(target_os = "linux")]
+            let name = if is_direct_alsa(&d) {
+                format!("ALSA hw · {name}")
+            } else {
+                name
+            };
+            let name = if asio { format!("ASIO · {name}") } else { name };
             out.push(DeviceEntry { id, name });
         }
     }
-    out
 }
 
 pub fn device_name(d: &Device) -> String {
@@ -166,6 +184,16 @@ pub fn device_name(d: &Device) -> String {
 pub fn find_device(pref: Option<&str>) -> Result<(Device, bool)> {
     let host = cpal::default_host();
     if let Some(id) = pref {
+        #[cfg(all(windows, feature = "asio"))]
+        if let Ok(parsed) = id.parse::<cpal::DeviceId>()
+            && parsed.host() == cpal::HostId::Asio
+        {
+            let asio = cpal::host_from_id(cpal::HostId::Asio)?;
+            return asio
+                .device_by_id(&parsed)
+                .map(|d| (d, false))
+                .ok_or_else(|| anyhow!("ASIO device is unavailable"));
+        }
         if let Ok(parsed) = id.parse()
             && let Some(d) = host.device_by_id(&parsed)
         {
@@ -187,6 +215,26 @@ pub fn find_device(pref: Option<&str>) -> Result<(Device, bool)> {
         .default_output_device()
         .ok_or_else(|| anyhow!("нет устройства вывода"))?;
     Ok((d, false))
+}
+
+#[cfg(windows)]
+pub fn is_asio(device: &Device) -> bool {
+    #[cfg(feature = "asio")]
+    {
+        device.id().is_ok_and(|id| id.host() == cpal::HostId::Asio)
+    }
+    #[cfg(not(feature = "asio"))]
+    {
+        let _ = device;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_direct_alsa(device: &Device) -> bool {
+    device
+        .id()
+        .is_ok_and(|id| id.host() == cpal::HostId::Alsa && id.id().starts_with("hw:"))
 }
 
 fn format_rank(f: SampleFormat) -> i32 {

@@ -14,6 +14,7 @@ pub mod mouse;
 #[cfg(test)]
 mod tests;
 pub mod theme;
+pub mod visualizer;
 
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ fn animating(app: &App) -> bool {
     match app.screen {
         Screen::Demo => true,
         Screen::Eq => playing || app.meter_pre.max(app.meter_post) > 1e-6,
-        Screen::Main | Screen::Mini => {
+        Screen::Main | Screen::Mini | Screen::Visualizer => {
             playing
                 || app.meter_l.max(app.meter_r) > 0.001
                 || app.analyzer.peaks().iter().any(|&p| p > 0.0)

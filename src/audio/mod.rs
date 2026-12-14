@@ -4,11 +4,15 @@
 //! (`EngineEvent`). DSP выполняется в callback устройства (`dsp::CallbackState`),
 //! поэтому изменения EQ и громкости слышны сразу, а не после опустошения очереди.
 
+pub mod autoeq;
 pub mod decoder;
+pub mod dsd;
 pub mod dsp;
 pub mod eq;
 #[cfg(windows)]
 mod exclusive;
+#[cfg(target_os = "macos")]
+mod hog;
 pub mod output;
 mod preload;
 
@@ -54,8 +58,9 @@ pub enum Command {
     Stop,
     /// Сменить устройство (`None` — по умолчанию). Текущий трек продолжается с той же позиции.
     SetDevice(Option<String>),
-    #[cfg(windows)]
     SetExclusive(bool),
+    #[cfg(windows)]
+    SetDop(bool),
     #[cfg(windows)]
     SetBitPerfect(bool),
     Shutdown,
@@ -251,6 +256,8 @@ struct Engine {
     device_pref: Option<String>,
     exclusive: bool,
     bit_perfect: bool,
+    dop_enabled: bool,
+    dop_active: bool,
     underruns_at_start: u64,
     drain_until: Option<u64>,
     release_at: Option<Instant>,
@@ -283,6 +290,8 @@ impl Engine {
             device_pref: device,
             exclusive: false,
             bit_perfect: false,
+            dop_enabled: false,
+            dop_active: false,
             underruns_at_start: 0,
             drain_until: None,
             release_at: None,
@@ -390,12 +399,20 @@ impl Engine {
                 self.device_pref = dev;
                 self.reopen_keep_position();
             }
-            #[cfg(windows)]
             Command::SetExclusive(enabled) => {
                 if self.exclusive != enabled {
                     self.exclusive = enabled;
                     if !self.bit_perfect {
                         self.reopen_keep_position();
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Command::SetDop(enabled) => {
+                if self.dop_enabled != enabled {
+                    self.dop_enabled = enabled;
+                    if self.dec.as_ref().is_some_and(|d| d.info.dsd_rate.is_some()) {
+                        self.reopen(true);
                     }
                 }
             }
@@ -412,7 +429,11 @@ impl Engine {
     }
 
     fn use_exclusive(&self) -> bool {
-        self.exclusive || self.bit_perfect
+        self.exclusive || self.exact_output()
+    }
+
+    fn exact_output(&self) -> bool {
+        self.bit_perfect || self.dop_active
     }
 
     fn set_paused(&mut self, p: bool) {
@@ -422,7 +443,7 @@ impl Engine {
         }
         // Даём callback завершить плавное затухание, затем освобождаем устройство.
         self.release_at =
-            (p && self.use_exclusive() && self.out.as_ref().is_some_and(|o| o.info.access != Access::Other))
+            (p && self.use_exclusive() && self.out.as_ref().is_some_and(|o| o.info.access == Access::Exclusive))
                 .then(|| Instant::now() + Duration::from_millis(100));
         self.shared.paused.store(p, Ordering::Relaxed);
         self.set_status(|s| {
@@ -490,10 +511,11 @@ impl Engine {
     fn open_output(&mut self, want_rate: u32, want_ch: usize, exact: Option<u32>) -> Result<()> {
         self.close_output();
         let backend = output::backend_for(self.device_pref.as_deref());
-        if self.bit_perfect {
+        let exact_output = self.exact_output();
+        if exact_output {
             anyhow::ensure!(
                 cfg!(windows) && backend == output::Backend::Cpal && exact.is_some(),
-                "Bit-perfect: требуется аудиоустройство WASAPI Exclusive"
+                "Bit-perfect / DoP requires a WASAPI Exclusive device"
             );
         }
         if backend == output::Backend::NoDevice {
@@ -505,17 +527,31 @@ impl Engine {
             (None, r, 2, true, "F32".to_string())
         } else {
             let (device, fell_back) = output::find_device(self.device_pref.as_deref())?;
+            #[cfg(windows)]
+            anyhow::ensure!(
+                !exact_output || !output::is_asio(&device),
+                "Bit-perfect / DoP requires a WASAPI device"
+            );
+            #[cfg(target_os = "linux")]
+            if self.use_exclusive() {
+                anyhow::ensure!(
+                    output::is_direct_alsa(&device),
+                    "ALSA Exclusive requires a direct hardware (hw:) output device"
+                );
+            }
             if fell_back {
-                anyhow::ensure!(!self.bit_perfect, "Bit-perfect: выбранное устройство недоступно");
+                anyhow::ensure!(!exact_output, "Bit-perfect / DoP: selected device is unavailable");
                 self.emit(EngineEvent::Notice(
                     "Выбранное устройство недоступно — используется устройство по умолчанию".into(),
                 ));
             }
             #[cfg(windows)]
-            if self.use_exclusive() && !fell_back {
+            if self.use_exclusive() && !fell_back && !output::is_asio(&device) {
                 use cpal::traits::DeviceTrait;
-                let channels = if self.bit_perfect { want_ch } else { want_ch.clamp(2, 8) };
-                let result = self.start_output(want_rate, channels, false, |state| {
+                let channels = if exact_output { want_ch } else { want_ch.clamp(2, 8) };
+                let dop = self.dop_active;
+                let result = self.start_output(want_rate, channels, false, |mut state| {
+                    state.dop = dop;
                     let id = device.id()?.id().to_owned();
                     let (stream, format) = exclusive::Stream::start(id, want_rate, state, exact)?;
                     let (_, valid, _, label) = format.spec();
@@ -524,7 +560,7 @@ impl Engine {
                         exact_bits: exact.map(|_| valid as u32),
                         device_name: output::device_name(&device),
                         sample_rate: want_rate,
-                        sample_format: label.into(),
+                        sample_format: if dop { format!("DoP {label}") } else { label.into() },
                         channels,
                         resampled_from: None,
                     };
@@ -532,7 +568,7 @@ impl Engine {
                 });
                 match result {
                     Ok(()) => return Ok(()),
-                    Err(e) if self.bit_perfect => return Err(e.context("Bit-perfect: WASAPI Exclusive")),
+                    Err(e) if exact_output => return Err(e.context("Bit-perfect / DoP: WASAPI Exclusive")),
                     Err(e) => self.emit(EngineEvent::Notice(format!("WASAPI Exclusive → Shared: {e:#}"))),
                 }
             }
@@ -545,24 +581,46 @@ impl Engine {
             (Some((device, cfg)), r, c, fixed_rate, f)
         };
         let shared = self.shared.clone();
+        #[cfg(target_os = "macos")]
+        let exclusive = self.use_exclusive();
         self.start_output(rate, channels, fixed_rate, |state| {
-            let (stream, device_name) = match &device {
-                Some((d, cfg)) => (
-                    output::Sink::Cpal(output::build_stream(d, cfg, state, shared)?),
-                    output::device_name(d),
-                ),
+            let (stream, device_name, access) = match &device {
+                Some((d, cfg)) => {
+                    #[cfg(target_os = "macos")]
+                    let hog = exclusive.then(|| hog::HogMode::take(d)).transpose()?;
+                    let stream = output::build_stream(d, cfg, state, shared)?;
+                    #[cfg(target_os = "macos")]
+                    let (stream, access) = match hog {
+                        Some(hog) => (output::Sink::CoreAudioExclusive(stream, hog), Access::Exclusive),
+                        None => (output::Sink::Cpal(stream), Access::Shared),
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let stream = output::Sink::Cpal(stream);
+                    #[cfg(windows)]
+                    let access = match output::is_asio(d) {
+                        #[cfg(feature = "asio")]
+                        true => Access::Asio,
+                        _ => Access::Shared,
+                    };
+                    #[cfg(target_os = "linux")]
+                    let access = if output::is_direct_alsa(d) {
+                        Access::Exclusive
+                    } else {
+                        Access::Shared
+                    };
+                    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+                    let access = Access::Shared;
+                    (stream, output::device_name(d), access)
+                }
                 None => (
                     output::Sink::Null(output::NullStream::start(state, rate, channels)),
                     "Виртуальный вывод (без звука)".to_string(),
+                    Access::Other,
                 ),
             };
             let info = OutputInfo {
                 exact_bits: None,
-                access: if cfg!(windows) && device.is_some() {
-                    Access::Shared
-                } else {
-                    Access::Other
-                },
+                access,
                 device_name,
                 sample_rate: rate,
                 sample_format: fmt,
@@ -616,11 +674,14 @@ impl Engine {
         self.cancel_boundary();
         self.shared.paused.store(true, Ordering::Relaxed);
         self.preload.poll();
+        let want_dop = self.dop_enabled && dsd::is_dsd(crate::library::cue::source(path));
+        let dop_changed = self.dop_active != want_dop;
+        self.dop_active = want_dop;
         let prepared = self
             .preload
             .ready
             .take()
-            .filter(|next| next.path == path && start == 0.0);
+            .filter(|next| !want_dop && !dop_changed && next.path == path && start == 0.0);
         self.preload.clear();
         let (mut dec, head, compatible, converter) = match prepared {
             Some(next) => (next.decoder, next.samples, next.compatible, next.resamp),
@@ -630,7 +691,7 @@ impl Engine {
         let src_ch = dec.info.channels;
         // Восстановление сессии на паузе не должно захватывать звуковую карту.
         if paused
-            && (self.bit_perfect
+            && (self.exact_output()
                 || (self.exclusive && output::backend_for(self.device_pref.as_deref()) == output::Backend::Cpal))
         {
             self.close_output();
@@ -639,8 +700,12 @@ impl Engine {
             self.set_track(path, dec, true);
             return Ok(());
         }
-        let exact = self.bit_perfect.then(|| dec.require_exact_pcm()).transpose()?;
-        if self.target().is_none_or(|t| !t.compatible(src_rate, src_ch, exact)) {
+        let exact = if want_dop {
+            Some(dec.set_dop()?)
+        } else {
+            self.bit_perfect.then(|| dec.require_exact_pcm()).transpose()?
+        };
+        if dop_changed || self.target().is_none_or(|t| !t.compatible(src_rate, src_ch, exact)) {
             self.open_output(src_rate, src_ch, exact)?;
         }
         let (out_rate, out_ch) = {
@@ -664,7 +729,7 @@ impl Engine {
         let info_now = self.out.as_ref().map(|o| o.info.clone());
         self.set_status(|s| s.output = info_now);
         let pos = if start > 0.0 {
-            if self.bit_perfect {
+            if self.exact_output() {
                 dec.seek(start)?
             } else {
                 dec.seek(start).unwrap_or(0.0)
@@ -714,6 +779,7 @@ impl Engine {
 
     fn seek(&mut self, secs: f64) {
         self.cancel_boundary();
+        let exact = self.exact_output();
         let Some(dec) = &mut self.dec else { return };
         let dur = dec.info.duration_secs.unwrap_or(f64::MAX);
         let target = secs.clamp(0.0, (dur - 0.25).max(0.0));
@@ -721,7 +787,7 @@ impl Engine {
             Ok(actual) => {
                 self.draining = false;
                 self.ended_sent = false;
-                if !self.bit_perfect {
+                if !exact {
                     self.flush(actual);
                     return;
                 }
@@ -828,6 +894,8 @@ impl Engine {
     }
 
     fn prepare(&mut self, next: Option<PathBuf>) {
+        let next = next
+            .filter(|path| !self.dop_active && !(self.dop_enabled && dsd::is_dsd(crate::library::cue::source(path))));
         if self.preload.path == next {
             return;
         }
@@ -861,7 +929,7 @@ impl Engine {
         }
         // WASAPI мог только что забрать последний блок. При смене формата или
         // остановке даём обоим буферам устройства доиграть перед закрытием.
-        if self.bit_perfect {
+        if self.exact_output() {
             let callbacks = self.shared.callbacks.load(Ordering::Acquire);
             if callbacks < *self.drain_until.get_or_insert(callbacks + 2) {
                 return;
@@ -935,14 +1003,12 @@ impl Engine {
     }
 
     fn fill(&mut self) -> Result<()> {
+        let exact = self.exact_output();
         let Some(out) = &mut self.out else { return Ok(()) };
         if self.dec.is_none() {
             return Ok(());
         }
-        if self.bit_perfect
-            && !self.draining
-            && self.shared.underruns.load(Ordering::Acquire) != self.underruns_at_start
-        {
+        if exact && !self.draining && self.shared.underruns.load(Ordering::Acquire) != self.underruns_at_start {
             anyhow::bail!("Bit-perfect: прерывание потока, буфер опустел");
         }
         let out_ch = out.channels;
@@ -967,7 +1033,7 @@ impl Engine {
             let src_ch = dec.info.channels;
             match dec.next_block() {
                 Ok(Some(block)) => {
-                    if self.bit_perfect {
+                    if exact {
                         self.pending.extend_from_slice(block);
                         continue;
                     }
@@ -991,7 +1057,7 @@ impl Engine {
                     }
                     self.draining = true;
                 }
-                Err(e) if self.bit_perfect => return Err(e),
+                Err(e) if exact => return Err(e),
                 Err(e) => {
                     let _ = self.events.send(EngineEvent::Error {
                         path: self.path.clone(),

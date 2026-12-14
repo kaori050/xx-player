@@ -47,6 +47,9 @@ def package(binary, archive):
         add("README.md", (ROOT / "README.md").read_bytes())
         for image in ("logo.png", "home.png", "all-tracks.png", "settings.png"):
             add(f"images/{image}", (ROOT / "images" / image).read_bytes())
+        for notice in ("LICENSE", "README.md"):
+            path = f"profiles/autoeq/{notice}"
+            add(path, (ROOT / path).read_bytes())
 
 
 if __name__ == "__main__":

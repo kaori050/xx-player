@@ -159,6 +159,10 @@ fn render(
     let (bits, _, _, _) = format.spec();
     let mut samples = vec![0.0; frames * state.channels];
     let mut data = vec![0; samples.len() * bits / 8];
+    if state.dop {
+        state.render(&mut samples);
+        format.encode(&samples, &mut data);
+    }
     writer.write_to_device(&data, None)?;
     client.start_stream()?;
     event.wait_for_event(500)?;

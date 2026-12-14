@@ -41,6 +41,7 @@ pub fn expand_tilde(s: &str) -> String {
 pub enum Screen {
     Diagnostics,
     Lyrics,
+    Visualizer,
     /// Добавление папки с музыкой (первый запуск или из настроек).
     AddRoot {
         first_run: bool,
@@ -102,6 +103,7 @@ pub enum PromptKind {
     ExportM3u { id: i64 },
     ImportM3u,
     SavePreset,
+    ImportAutoEq,
     ImportDir,
     CoverFile,
     ImportFile,
@@ -200,6 +202,8 @@ pub struct App {
     /// Результаты проверки файлов декодером (импорт).
     pub verified: HashMap<PathBuf, crate::library::verify::VerifyReport>,
     pub analyzer: Analyzer,
+    pub visual_view: crate::ui::visualizer::View,
+    pub spectrogram: crate::visual::TrackSpectrogram,
     analysis: Option<HeapCons<f32>>,
     analysis_tmp: Vec<f32>,
     pub analysis_active: bool,
@@ -218,6 +222,7 @@ pub struct App {
     pub roots_sel: usize,
     pub settings_sel: usize,
     pub eq_sel: usize,
+    pub eq_field: usize,
     pub devices: Vec<DeviceEntry>,
     pub device_sel: usize,
 
@@ -251,13 +256,16 @@ impl App {
         let lib = Library::open(&paths.library_db())?;
         let shared = Arc::new(Shared::default());
         let engine = EngineHandle::spawn(shared.clone(), settings.device.clone());
-        #[cfg(windows)]
-        if settings.wasapi_exclusive {
+        if settings.prefer_exclusive() {
             engine.send(Command::SetExclusive(true));
         }
         #[cfg(windows)]
         if settings.bit_perfect {
             engine.send(Command::SetBitPerfect(true));
+        }
+        #[cfg(windows)]
+        if settings.dsd_dop {
+            engine.send(Command::SetDop(true));
         }
         let roots = lib.roots()?;
         let background_index = !roots.is_empty() && lib.large_index()?;
@@ -322,6 +330,8 @@ impl App {
             flac: None,
             verified: HashMap::new(),
             analyzer: Analyzer::new(),
+            visual_view: Default::default(),
+            spectrogram: Default::default(),
             analysis: None,
             analysis_tmp: vec![0.0; 1 << 15],
             analysis_active: false,
@@ -339,6 +349,7 @@ impl App {
             roots_sel: 0,
             settings_sel: 0,
             eq_sel: 5,
+            eq_field: 0,
             devices: Vec::new(),
             device_sel: 0,
             messages: VecDeque::new(),
@@ -1309,7 +1320,7 @@ impl App {
     }
 
     pub fn change_volume(&mut self, d: f32) {
-        if self.settings.bit_perfect {
+        if self.volume_locked() {
             self.notify(self.t("bit_perfect_volume"));
             return;
         }
@@ -1318,6 +1329,14 @@ impl App {
         if self.settings.output_mode == OutputMode::Direct {
             self.notify(self.t("direct_volume_note"));
         }
+    }
+
+    pub fn volume_locked(&self) -> bool {
+        self.settings.bit_perfect || self.dop_active()
+    }
+
+    pub fn dop_active(&self) -> bool {
+        self.settings.dsd_dop && self.status.source.as_ref().is_some_and(|s| s.dsd_rate.is_some())
     }
 
     // ------------------------------------------------------------------ звук и DSP
@@ -1329,7 +1348,10 @@ impl App {
             .direct
             .store(s.output_mode == OutputMode::Direct, Ordering::Relaxed);
         self.shared.limiter.store(s.limiter, Ordering::Relaxed);
-        self.shared.eq.set(s.eq.enabled, &s.eq.gains_db);
+        self.shared
+            .crossfeed
+            .store([0.0, 0.12, 0.21, 0.32][s.crossfeed.min(3) as usize]);
+        self.publish_eq();
         let p = self.current.and_then(|c| self.queue.get(c)).cloned();
         self.update_gain_for(p.as_deref());
     }
@@ -1371,11 +1393,26 @@ impl App {
         let rg = self.replay_gain(path);
         let eqs = &self.settings.eq;
         let auto = if eqs.enabled && eqs.auto_preamp {
-            eq::auto_preamp_db(&eqs.gains_db, self.dsp_rate())
+            if eqs.parametric {
+                eq::parametric_preamp_db(&eqs.filters, self.dsp_rate())
+            } else {
+                eq::auto_preamp_db(&eqs.gains_db, self.dsp_rate())
+            }
         } else {
             0.0
         };
-        let manual = if eqs.enabled { eqs.preamp_db } else { 0.0 };
+        let manual = if !eqs.enabled {
+            0.0
+        } else if eqs.parametric {
+            eqs.parametric_preamp
+        } else {
+            eqs.preamp_db
+        };
+        let auto = if eqs.parametric && eqs.auto_preamp {
+            (auto - manual).min(0.0)
+        } else {
+            auto
+        };
         self.rg_applied_db = rg;
         self.auto_preamp_db = auto;
         self.total_gain_db = rg + manual + auto;
@@ -1384,9 +1421,32 @@ impl App {
     }
 
     pub fn eq_changed(&mut self) {
-        self.shared.eq.set(self.settings.eq.enabled, &self.settings.eq.gains_db);
+        self.publish_eq();
         let p = self.current.and_then(|c| self.queue.get(c)).cloned();
         self.update_gain_for(p.as_deref());
+    }
+
+    fn publish_eq(&self) {
+        let settings = &self.settings.eq;
+        let filters = if settings.parametric {
+            settings.filters
+        } else {
+            eq::graphic_filters(&settings.gains_db)
+        };
+        self.shared.eq.set_filters(settings.enabled, &filters);
+    }
+
+    pub fn load_autoeq(&mut self, name: &str, text: &str) -> anyhow::Result<()> {
+        let (filters, preamp) = crate::audio::autoeq::parse(text)?;
+        let settings = &mut self.settings.eq;
+        settings.enabled = true;
+        settings.parametric = true;
+        settings.filters = filters;
+        settings.parametric_preamp = preamp;
+        settings.headphone_profile = Some(name.to_string());
+        self.eq_changed();
+        self.save_settings();
+        Ok(())
     }
 
     pub fn eq_adjust(&mut self, band: usize, delta: f32) {
@@ -1510,6 +1570,9 @@ impl App {
     }
 
     pub fn leave_overlay_screen(&mut self) {
+        if self.screen == Screen::Visualizer {
+            self.spectrogram = Default::default();
+        }
         let back = std::mem::replace(&mut self.return_screen, Screen::Main);
         self.screen = if back == Screen::Demo { Screen::Main } else { back };
     }
@@ -1536,6 +1599,7 @@ impl App {
             PromptKind::ExportM3u { .. } => self.t("prompt_export_path"),
             PromptKind::ImportM3u => self.t("prompt_import_path"),
             PromptKind::SavePreset => self.t("prompt_preset_name"),
+            PromptKind::ImportAutoEq => self.t("eq_import"),
             PromptKind::ImportDir => self.t("set_import_dir"),
             PromptKind::CoverFile => self.t("more_cover_file"),
             PromptKind::ImportFile => self.t("more_import_file"),
@@ -1657,6 +1721,17 @@ impl App {
                 db: self.paths.library_db(),
             }),
             PromptKind::SavePreset => self.save_user_preset(&text),
+            PromptKind::ImportAutoEq => {
+                let path = PathBuf::from(expand_tilde(text.trim()));
+                let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                let result = (|| {
+                    let bytes = crate::file_io::read_limited(&path, 64 * 1024)?;
+                    self.load_autoeq(&name, std::str::from_utf8(&bytes)?)
+                })();
+                if let Err(err) = result {
+                    self.notify(format!("AutoEQ: {err}"));
+                }
+            }
         }
     }
 
@@ -1732,6 +1807,11 @@ impl App {
     pub fn tick(&mut self) -> bool {
         let status = self.engine.status();
         let mut changed = self.status != status;
+        if self.screen == Screen::Visualizer && self.visual_view == crate::ui::visualizer::View::Spectrogram {
+            changed |= self.spectrogram.update(status.path.as_deref());
+        } else if self.spectrogram.has_track() {
+            self.spectrogram = Default::default();
+        }
         changed |= self.diagnostics.tick(self.screen == Screen::Diagnostics);
         self.status = status;
         let position = self.engine.position();
@@ -1937,7 +2017,10 @@ impl App {
         if !visual.reduce_motion
             && (self.screen == Screen::Demo
                 || (self.status.state == PlayState::Playing
-                    && matches!(self.screen, Screen::Main | Screen::Mini | Screen::Eq)
+                    && matches!(
+                        self.screen,
+                        Screen::Main | Screen::Mini | Screen::Eq | Screen::Visualizer
+                    )
                     && self.search.is_none()
                     && self.prompt.is_none()
                     && self.flac.is_none()
@@ -2000,7 +2083,8 @@ impl App {
         self.settings.appearance.layout = match self.settings.appearance.layout {
             Vinyl => Hifi,
             Hifi => Minimal,
-            Minimal => Vinyl,
+            Minimal => Cassette,
+            Cassette => Vinyl,
         };
         self.needs_clear = true;
         self.save_settings();
@@ -2013,13 +2097,16 @@ impl App {
 
     /// Сброс всех настроек (медиатека, плейлисты и папки не затрагиваются).
     pub fn reset_settings(&mut self) {
-        #[cfg(windows)]
-        if self.settings.wasapi_exclusive {
+        if self.settings.prefer_exclusive() {
             self.engine.send(Command::SetExclusive(false));
         }
         #[cfg(windows)]
         if self.settings.bit_perfect {
             self.engine.send(Command::SetBitPerfect(false));
+        }
+        #[cfg(windows)]
+        if self.settings.dsd_dop {
+            self.engine.send(Command::SetDop(false));
         }
         let lang = self.settings.language;
         self.settings = crate::config::Settings {

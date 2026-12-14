@@ -20,9 +20,9 @@
 
 XX Player indexes your music folders in SQLite and plays files where they are.
 It opens in a 90s Hi-Fi layout with a spectrum display and stereo level meters.
-Press `O` to switch to Vinyl or Minimal, or `V` to fit the player into a small terminal pane.
+Press `O` to cycle through 90s Hi-Fi, Minimal, Cassette Deck, and Vinyl, or `V` to fit the player into a small terminal pane.
 
-The library scans `.flac`, `.wav`, `.mp3`, `.ogg`, `.oga`, `.m4a`, `.alac`, `.aif`, `.aiff`, and `.caf` files.
+The library scans `.flac`, `.wav`, `.mp3`, `.ogg`, `.oga`, `.m4a`, `.alac`, `.aif`, `.aiff`, `.caf`, `.dsf`, and `.dff` files.
 Playback depends on the codec inside the file.
 Local playback works offline. Network access is off by default.
 
@@ -38,7 +38,7 @@ Local playback works offline. Network access is off by default.
 
 ## Quick start
 
-Download [XX Player v0.1.0](https://github.com/kaori050/xx-player/releases/tag/v0.1.0).
+Download the [latest XX Player release](https://github.com/kaori050/xx-player/releases/latest).
 The release includes `SHA256SUMS.txt` for all three downloads.
 
 | Platform | Run the packaged build |
@@ -117,6 +117,7 @@ These shortcuts apply on the main screen. Inside a text field, letters go into t
 | `M` | Open More for imports, cover art, diagnostics, and other actions |
 | `E` | Open the 10-band equalizer |
 | `F3` | Open or close diagnostics |
+| `F4` | Open or close the full-screen visualizer. Use `←`, `→`, or `Tab` to switch views. |
 | `V` | Toggle mini mode |
 | `C` / `O` | Cycle colors or layouts |
 | `S` | Open or close Settings |
@@ -261,10 +262,45 @@ Press `E` to open the equalizer. Select a band with `←` / `→` or click it.
 | `B` / `A` / `L` | Toggle EQ bypass, automatic preamp, or the limiter |
 | `M` | Switch between Direct and DSP when Bit-perfect is off |
 | `Esc`, `E`, or `Q` | Save and return |
+| `F6` | Switch between the graphic and parametric EQ |
+| `F7` | Load the next bundled AutoEQ headphone profile |
+
+The parametric EQ supports ten peaking or shelf filters. Use `←` /`→` to select a filter,
+`Tab` to select type, frequency, gain, or Q, and `↑` /`↓` to adjust the selected value.
+In this mode, press `I` to import an AutoEQ ParametricEQ text file. Bundled profiles are
+available for the Sennheiser HD 600, Beyerdynamic DT 770 Pro, and Sony WH-1000XM4.
+See [profile sources and licensing](profiles/autoeq/README.md).
+
+**Settings → Sound → Crossfeed** mixes a small amount of low-frequency content between
+the left and right channels during stereo DSP playback. Choose Light, Medium, or Strong.
+
+### ASIO, CoreAudio, and ALSA
+
+- **Windows ASIO** is opt-in at build time with `cargo build --release --locked --features asio`.
+  The packaged Windows executable uses WASAPI.
+  Install the ASIO device driver, the Steinberg SDK, and LLVM/Clang. Set `CPAL_ASIO_DIR` to
+  the SDK directory and `LIBCLANG_PATH` to the folder containing `libclang.dll`.
+  Select an **ASIO** entry in **Settings → Sound → Output device**, then press Enter.
+- **macOS** offers exclusive access through CoreAudio hog mode. Choose **Exclusive** under
+  **Settings → Sound → Device access**. The player reports when the device refuses access.
+- **Linux** uses direct ALSA hardware output for exclusive access. Select an **ALSA hw** device
+  under **Output device** and choose **Exclusive** under **Device access**. Hardware already
+  held by PipeWire, PulseAudio, or another app may be busy.
+
+### DSD and DoP
+
+DSF and uncompressed DFF files play as filtered PCM by default. Both formats support mono and
+stereo DSD64, DSD128, and DSD256. DST-compressed DFF is outside the supported formats.
+
+On Windows, **Settings → Sound → DSD over PCM (DoP)** sends DSD to a compatible DAC through
+WASAPI Exclusive. Turn down the device volume before enabling DoP. The DAC must accept DoP
+and the source's corresponding integer PCM carrier rate. DoP bypasses DSP and resampling
+and refuses playback when the exact format cannot open.
 
 ## Appearance and cover art
 
-Under **Settings → Appearance**, choose **90s Hi-Fi** (default), **Vinyl**, or **Minimal**.
+Under **Settings → Appearance**, choose **90s Hi-Fi** (default), **Vinyl**, **Minimal**,
+or **Cassette Deck**. The cassette reels turn during playback and stay still with reduced motion.
 The eleven palettes are Cyan (default), Green, Black, Pink, Red, Purple, Electric blue, Mint, Amber,
 Tangerine, and Lime. You can also change the language, startup mode, and vinyl animation.
 
@@ -273,6 +309,10 @@ during the demo and active playback on the main, mini, and EQ screens. The targe
 with **Reduce motion**, during input on the main screen, or when a search or menu covers playback.
 The player skips continuous redraws when idle. Fixed caps run from 5 to 60 FPS in steps of 5.
 Loading a settings file with `config_version` below 4 converts 30 and 60 FPS to Auto.
+
+Press `F4` for full-screen spectrum, waveform, or track spectrogram views. The spectrogram
+analyzes sample windows across the track in a background thread. The vertical axis runs from
+low to high frequencies, and the horizontal axis follows track time.
 
 The player looks for a manual cover choice, embedded artwork, then an image in the track folder.
 Use a JPEG or PNG named `cover`, `folder`, `front`, `album`, or `albumart`.
@@ -426,6 +466,7 @@ distribution's ALSA bridge is installed. Common package names are `pipewire-alsa
 | `--gen-test-media <folder>` | Generate sample FLAC files at 44.1, 48, and 96 kHz, artwork, a WAV, and a deliberately damaged test file |
 | `--check-playback <file>...` | Test playback, pause, and seeking on the first file. A second file adds a track-change check. Additional files are ignored. Returns a nonzero exit code on failure. |
 | `--list-devices` | List audio output devices |
+| `--licenses` | Display the license for the bundled AutoEQ profiles |
 | `-h` / `--help` | Print help |
 | `-V` / `--version` | Print the version |
 

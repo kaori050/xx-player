@@ -129,7 +129,7 @@ fn press(app: &mut App, code: KeyCode) {
 }
 
 pub(super) fn volume_enabled(app: &App) -> bool {
-    !app.settings.bit_perfect && app.settings.output_mode == OutputMode::Dsp
+    !app.volume_locked() && app.settings.output_mode == OutputMode::Dsp
 }
 
 fn adjust_slider(app: &mut App, target: Target, area: Rect, column: u16) {
