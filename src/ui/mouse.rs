@@ -13,9 +13,12 @@ use crate::audio::{Command, PlayState};
 use crate::config::OutputMode;
 use crate::search::Tab;
 
+pub(super) const VOLUME_POSITIONS: u16 = 101;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Panel {
     Library,
+    Queue,
     Settings,
     Browse,
     Roots,
@@ -25,6 +28,7 @@ pub enum Panel {
     More,
     Covers,
     Flac,
+    Outputs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,16 +44,26 @@ pub enum Target {
     Next,
     Seek,
     Volume,
+    VolumePicker,
     VolumeStep(i8),
     VolumeLabel,
+    OutputPicker,
 }
 
 struct SliderDrag {
     target: Target,
     area: Rect,
     start: u16,
-    column: u16,
+    pos: Position,
     track: Option<std::path::PathBuf>,
+}
+
+struct QueueDrag {
+    from: usize,
+    start: Position,
+    destination: Option<usize>,
+    moved: bool,
+    double_click: bool,
 }
 
 fn fraction(area: Rect, column: u16) -> f64 {
@@ -59,28 +73,43 @@ fn fraction(area: Rect, column: u16) -> f64 {
 
 #[derive(Default)]
 pub struct Mouse {
+    pub(super) volume_picker: bool,
+    pub(super) volume_scroll: Rect,
     areas: Vec<(Rect, Target)>,
     offsets: HashMap<Panel, usize>,
     scroll: Rect,
     last: Option<(Target, Position, Instant)>,
     drag: Option<SliderDrag>,
+    queue_drag: Option<QueueDrag>,
 }
 
 impl Mouse {
     pub fn clear(&mut self) {
         self.areas.clear();
+        self.volume_scroll = Rect::default();
         self.scroll = Rect::default();
     }
 
     pub fn cancel(&mut self) {
         self.last = None;
         self.drag = None;
+        self.queue_drag = None;
+    }
+
+    pub(super) fn queue_destination(&self) -> Option<(usize, &'static str)> {
+        let drag = self.queue_drag.as_ref()?;
+        let destination = drag.destination?;
+        Some((destination, if destination < drag.from { "↑ " } else { "↓ " }))
+    }
+
+    fn hit(&self, pos: Position) -> Option<(Rect, Target)> {
+        self.areas.iter().rev().find(|(rect, _)| rect.contains(pos)).copied()
     }
 
     pub fn seek_preview(&self, track: Option<&std::path::Path>) -> Option<f64> {
         let drag = self.drag.as_ref()?;
-        (drag.target == Target::Seek && drag.start != drag.column && drag.track.as_deref() == track)
-            .then(|| fraction(drag.area, drag.column))
+        (drag.target == Target::Seek && drag.start != drag.pos.x && drag.track.as_deref() == track)
+            .then(|| fraction(drag.area, drag.pos.x))
     }
 
     pub fn add(&mut self, rect: Rect, target: Target) {
@@ -132,19 +161,54 @@ pub(super) fn volume_enabled(app: &App) -> bool {
     !app.volume_locked() && app.settings.output_mode == OutputMode::Dsp
 }
 
-fn adjust_slider(app: &mut App, target: Target, area: Rect, column: u16) {
-    let ratio = fraction(area, column);
+pub(super) fn volume_thumb(volume: f32, width: u16) -> u16 {
+    (volume.clamp(0.0, 1.0) * f32::from(width.saturating_sub(1))).round() as u16
+}
+
+fn adjust_slider(app: &mut App, target: Target, area: Rect, pos: Position) {
     match target {
         Target::Seek => {
             if let Some(duration) = app.status.duration.filter(|d| d.is_finite() && *d > 0.0)
                 && app.status.state != PlayState::Stopped
             {
-                app.engine.send(Command::Seek(ratio * duration));
+                app.engine.send(Command::Seek(fraction(area, pos.x) * duration));
             }
         }
-        Target::Volume if volume_enabled(app) => app.change_volume(ratio as f32 - app.settings.volume),
+        Target::Volume if volume_enabled(app) => {
+            let x = pos.x.saturating_sub(area.x).min(area.width - 1);
+            let y = pos.y.saturating_sub(area.y).min(area.height - 1);
+            let point = (y * area.width + x).min(VOLUME_POSITIONS - 1);
+            app.set_volume(f32::from(point) / f32::from(VOLUME_POSITIONS - 1));
+        }
         _ => {}
     }
+}
+
+fn queue_motion(app: &mut App, mut drag: QueueDrag, pos: Position, released: bool) -> bool {
+    let target = match app.mouse.hit(pos) {
+        Some((_, Target::Row(Panel::Queue, i))) => Some(i),
+        _ => None,
+    };
+    let destination = target.filter(|&index| index != drag.from);
+    let changed = drag.destination != destination;
+    drag.moved |= target != Some(drag.from);
+    if !released {
+        drag.destination = destination;
+        app.mouse.queue_drag = Some(drag);
+        return changed;
+    }
+    if let Some(to) = destination {
+        app.move_queue_entry(drag.from, to);
+        return true;
+    }
+    if !drag.moved {
+        if drag.double_click {
+            press(app, KeyCode::Enter);
+            return true;
+        }
+        app.mouse.last = Some((Target::Row(Panel::Queue, drag.from), drag.start, Instant::now()));
+    }
+    changed
 }
 
 pub fn handle(app: &mut App, event: MouseEvent) -> bool {
@@ -153,7 +217,12 @@ pub fn handle(app: &mut App, event: MouseEvent) -> bool {
         app.mouse.cancel();
         return false;
     }
+    let pos = Position::new(event.column, event.row);
     if matches!(event.kind, Drag(MouseButton::Left) | Up(MouseButton::Left)) {
+        let released = matches!(event.kind, Up(_));
+        if let Some(drag) = app.mouse.queue_drag.take() {
+            return queue_motion(app, drag, pos, released);
+        }
         let Some(mut drag) = app.mouse.drag.take() else {
             return false;
         };
@@ -162,13 +231,17 @@ pub fn handle(app: &mut App, event: MouseEvent) -> bool {
         {
             return false;
         }
-        let released = matches!(event.kind, Up(_));
-        let moved = drag.column != event.column;
-        drag.column = event.column;
+        let is_volume = drag.target == Target::Volume;
+        let moved = if is_volume {
+            drag.pos != pos
+        } else {
+            drag.pos.x != pos.x
+        };
+        drag.pos = pos;
         // Preview seeking during a drag. Avoid repeatedly flushing the decoder and audio buffer.
-        let seek = drag.target == Target::Seek && released && drag.start != drag.column;
-        if (drag.target == Target::Volume && moved) || seek {
-            adjust_slider(app, drag.target, drag.area, drag.column);
+        let seek = drag.target == Target::Seek && released && drag.start != pos.x;
+        if seek || (is_volume && moved) {
+            adjust_slider(app, drag.target, drag.area, pos);
         }
         if !released {
             app.mouse.drag = Some(drag);
@@ -181,51 +254,70 @@ pub fn handle(app: &mut App, event: MouseEvent) -> bool {
         ScrollDown => Some(KeyCode::Down),
         _ => return false,
     };
-    let pos = Position::new(event.column, event.row);
     let last = app.mouse.last.take();
     app.mouse.drag = None;
-    let hit = app
+    let cleared_preview = app
         .mouse
-        .areas
-        .iter()
-        .rev()
-        .find(|(rect, _)| rect.contains(pos))
-        .copied();
+        .queue_drag
+        .take()
+        .is_some_and(|drag| drag.destination.is_some());
     if let Some(code) = code {
-        if let Some((_, Target::Volume | Target::VolumeLabel | Target::VolumeStep(_))) = hit
-            && volume_enabled(app)
-        {
-            app.change_volume(if code == KeyCode::Up { 0.05 } else { -0.05 });
+        if app.mouse.volume_scroll.contains(pos) && volume_enabled(app) {
+            app.change_volume(if code == KeyCode::Up { 1 } else { -1 });
             return true;
         }
         if app.mouse.scroll.contains(pos) {
             press(app, code);
             return true;
         }
-        return false;
+        return cleared_preview;
     }
-    let Some((area, target)) = hit else {
-        return false;
+    let Some((area, target)) = app.mouse.hit(pos) else {
+        if app.output_picker {
+            app.close_output_picker();
+            return true;
+        }
+        return std::mem::take(&mut app.mouse.volume_picker) || cleared_preview;
     };
     match target {
         Target::Previous => app.prev(),
         Target::PlayPause => app.toggle_pause(),
         Target::Next => app.next(),
-        Target::VolumeStep(step) if volume_enabled(app) => app.change_volume(f32::from(step) * 0.05),
+        Target::OutputPicker => app.open_output_picker(),
+        Target::VolumePicker => app.mouse.volume_picker = volume_enabled(app),
+        Target::VolumeStep(step) if volume_enabled(app) => app.change_volume(i32::from(step)),
         Target::VolumeLabel | Target::VolumeStep(_) => return false,
         Target::Seek | Target::Volume => {
             app.mouse.drag = Some(SliderDrag {
                 target,
                 area,
                 start: event.column,
-                column: event.column,
+                pos,
                 track: app.status.path.clone(),
             });
-            adjust_slider(app, target, area, event.column);
+            adjust_slider(app, target, area, pos);
         }
         Target::Row(panel, i) => {
+            let double_click = last.is_some_and(|(prev, point, at)| {
+                prev == target && point == pos && at.elapsed() <= Duration::from_millis(500)
+            });
             match panel {
+                Panel::Outputs => {
+                    app.choose_output(i);
+                    return true;
+                }
                 Panel::Library => app.levels.last_mut().unwrap().sel = i,
+                Panel::Queue => {
+                    app.levels.last_mut().unwrap().sel = i;
+                    app.mouse.queue_drag = Some(QueueDrag {
+                        from: i,
+                        start: pos,
+                        destination: None,
+                        moved: false,
+                        double_click,
+                    });
+                    return true;
+                }
                 Panel::Settings => {
                     if app.settings_sel != i {
                         app.confirm_reset = false;
@@ -258,9 +350,7 @@ pub fn handle(app: &mut App, event: MouseEvent) -> bool {
                     }
                 }
             }
-            if last.is_some_and(|(prev, point, at)| {
-                prev == target && point == pos && at.elapsed() <= Duration::from_millis(500)
-            }) {
+            if double_click {
                 press(app, KeyCode::Enter);
             } else {
                 app.mouse.last = Some((target, pos, Instant::now()));

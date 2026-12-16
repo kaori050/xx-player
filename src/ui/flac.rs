@@ -334,9 +334,7 @@ pub fn link_for(r: &SearchResult) -> Option<String> {
 
 fn open_result(app: &mut App, r: &SearchResult) {
     if let Some(p) = &r.local_path {
-        app.queue = vec![p.clone()];
-        app.play_index(0);
-        app.bump();
+        app.play_queue(vec![p.clone()], 0);
         app.flac = None;
         return;
     }

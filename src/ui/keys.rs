@@ -244,6 +244,36 @@ pub fn handle_key(app: &mut App, k: KeyEvent) {
         app.quit = true;
         return;
     }
+    if app.output_picker {
+        match k.code {
+            KeyCode::Up => app.device_sel = app.device_sel.saturating_sub(1),
+            KeyCode::Down => app.device_sel = (app.device_sel + 1).min(app.devices.len()),
+            KeyCode::Home => app.device_sel = 0,
+            KeyCode::End => app.device_sel = app.devices.len(),
+            KeyCode::F(5) => app.refresh_devices(),
+            KeyCode::Enter => app.choose_output(app.device_sel),
+            KeyCode::Esc => app.close_output_picker(),
+            _ => {}
+        }
+        return;
+    }
+    if app.mouse.volume_picker {
+        match (k.code, app.keymap.action_for(&k)) {
+            (KeyCode::Left | KeyCode::Down, _) | (_, Some(Action::VolumeDown)) => {
+                app.change_volume(-1);
+                return;
+            }
+            (KeyCode::Right | KeyCode::Up, _) | (_, Some(Action::VolumeUp)) => {
+                app.change_volume(1);
+                return;
+            }
+            (KeyCode::Esc | KeyCode::Enter, _) => {
+                app.mouse.volume_picker = false;
+                return;
+            }
+            _ => app.mouse.volume_picker = false,
+        }
+    }
 
     // 1. Модальные текстовые поля.
     if app.prompt.is_some() {
@@ -342,8 +372,8 @@ fn handle_transport(app: &mut App, act: Action) -> bool {
         Action::PlayPause => app.toggle_pause(),
         Action::SeekBack => app.engine.send(Command::SeekBy(-SEEK_STEP)),
         Action::SeekForward => app.engine.send(Command::SeekBy(SEEK_STEP)),
-        Action::VolumeUp => app.change_volume(0.05),
-        Action::VolumeDown => app.change_volume(-0.05),
+        Action::VolumeUp => app.change_volume(1),
+        Action::VolumeDown => app.change_volume(-1),
         Action::Next => app.next(),
         Action::Prev => app.prev(),
         _ => return false,
@@ -440,19 +470,20 @@ fn handle_main(app: &mut App, k: KeyEvent) {
                 }
                 return;
             }
-            Action::ClearQueue => {
-                app.queue.clear();
-                app.session_dirty = true;
-                app.current = None;
-                app.plan_next();
-                app.engine.send(Command::Stop);
-                app.bump();
-                return;
-            }
+            Action::ClearQueue => return app.clear_queue(),
             _ => {}
         }
     }
     match k.code {
+        KeyCode::Up | KeyCode::Down if shift && app.level().nav == Nav::Queue => {
+            let from = app.level().sel;
+            let to = if k.code == KeyCode::Up {
+                from.saturating_sub(1)
+            } else {
+                from.saturating_add(1)
+            };
+            app.move_queue_entry(from, to);
+        }
         KeyCode::Up => app.move_sel(-1),
         KeyCode::Down => app.move_sel(1),
         KeyCode::PageUp => app.move_sel(-10),
@@ -626,22 +657,20 @@ fn handle_prompt(app: &mut App, k: KeyEvent) {
 fn handle_search(app: &mut App, k: KeyEvent) {
     let Some(s) = &mut app.search else { return };
     match s.input.handle(k) {
-        InputResult::Changed => app.update_search(),
+        InputResult::Changed => {
+            s.submit = None;
+            s.sel = 0;
+            app.update_search();
+        }
         InputResult::Submit => app.activate_search_hit(false),
-        InputResult::Cancel => app.search = None,
+        InputResult::Cancel => app.close_search(),
         InputResult::Other(k) => match k.code {
             KeyCode::Up => s.sel = s.sel.saturating_sub(1),
             KeyCode::Down => s.sel = (s.sel + 1).min(s.hits.len().saturating_sub(1)),
             KeyCode::PageUp => s.sel = s.sel.saturating_sub(10),
             KeyCode::PageDown => s.sel = (s.sel + 10).min(s.hits.len().saturating_sub(1)),
             // Tab — добавить найденный трек в очередь, не прерывая поиск.
-            KeyCode::Tab => {
-                if let Some(hit) = s.hits.get(s.sel).cloned()
-                    && let ItemKind::Track(p) = hit.kind
-                {
-                    app.enqueue(vec![p]);
-                }
-            }
+            KeyCode::Tab => app.activate_search_hit(true),
             _ => {}
         },
         InputResult::Unchanged => {}
@@ -872,7 +901,7 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
             let l = cycle(Lang::ALL, s.language, d);
             app.set_language(l);
         }
-        SettingItem::Volume => app.change_volume(0.05 * d as f32),
+        SettingItem::Volume => app.change_volume(d),
         SettingItem::Sleep => {
             if enter {
                 app.open_prompt(PromptKind::Sleep, "");

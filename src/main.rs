@@ -126,6 +126,7 @@ fn check_playback(files: &[PathBuf]) -> Result<()> {
                     return Ok(());
                 }
                 Ok(EngineEvent::Error { message, .. }) => bail!("error: {message}"),
+                #[cfg(windows)]
                 Ok(EngineEvent::Notice(m)) => println!("  note: {m}"),
                 _ => {}
             }

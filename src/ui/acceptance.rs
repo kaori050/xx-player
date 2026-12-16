@@ -235,6 +235,9 @@ fn full_user_path_on_synthetic_album() {
     // Поиск: «привет» находит трек; Enter открывает альбом, Enter на треке — воспроизведение.
     key(&mut app, KeyCode::Char('/'));
     type_text(&mut app, "привет");
+    wait_for(&mut app, "локальный поиск", 4, |a| {
+        a.search.as_ref().is_some_and(|s| s.pending.is_none())
+    });
     let labels: Vec<String> = app
         .search
         .as_ref()
@@ -345,7 +348,11 @@ fn full_user_path_on_synthetic_album() {
 fn no_device_reports_error_then_virtual_device_recovers() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = library_app(dir.path());
-    app.engine.send(Command::SetDevice(Some("xx:none".into())));
+    app.engine.send(Command::SetDevice {
+        device: Some("xx:none".into()),
+        revision: 0,
+        pause_on_loss: false,
+    });
     app.queue = app.tracks.iter().take(1).map(|t| t.path.clone()).collect();
     app.play_index(0);
     wait_for(
@@ -357,7 +364,11 @@ fn no_device_reports_error_then_virtual_device_recovers() {
     assert_ne!(app.status.state, PlayState::Playing);
     render(&mut app, 100, 30);
     // Устройство появилось (в тесте — виртуальное): трек продолжается без перезапуска программы.
-    app.engine.send(Command::SetDevice(Some("xx:null".into())));
+    app.engine.send(Command::SetDevice {
+        device: Some("xx:null".into()),
+        revision: 0,
+        pause_on_loss: false,
+    });
     app.play_index(0);
     wait_for(
         &mut app,
@@ -445,7 +456,7 @@ fn no_graphics_terminal_all_image_modes_and_resize() {
     });
     for mode in [ImageMode::Auto, ImageMode::Halfblocks, ImageMode::Text, ImageMode::Off] {
         app.settings.appearance.images = mode;
-        for layout in [LayoutStyle::Vinyl, LayoutStyle::Hifi, LayoutStyle::Minimal] {
+        for &layout in LayoutStyle::ALL {
             app.settings.appearance.layout = layout;
             for (w, h) in [(160, 50), (120, 34), (80, 24), (60, 20), (30, 8), (10, 3), (1, 1)] {
                 render(&mut app, w, h);
@@ -683,11 +694,14 @@ fn gapless_manual_next_uses_prepared_track_and_preserves_shuffle_history() {
     });
     assert_eq!(app.current, Some(1));
     assert_eq!(app.shared.underruns.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let previous = app.queue[0].clone();
+    app.move_queue_entry(0, 1);
+    assert_eq!(app.current, Some(0));
     key(&mut app, KeyCode::Char('p'));
     wait_for(&mut app, "возврат из истории", 4, |a| {
-        a.status.path.as_ref() == a.queue.first()
+        a.status.path.as_ref() == Some(&previous)
     });
-    assert_eq!(app.current, Some(0));
+    assert_eq!(app.current, Some(1));
 }
 
 #[test]

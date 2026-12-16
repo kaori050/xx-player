@@ -298,7 +298,8 @@ pub enum ScanJob {
 
 pub struct TrackIndex {
     pub roots: Vec<Root>,
-    pub tracks: Vec<Track>,
+    pub tracks: std::sync::Arc<[Track]>,
+    pub search: crate::search::local::Index,
     pub by_path: HashMap<PathBuf, usize>,
     pub counts: (usize, usize, usize),
 }
@@ -323,7 +324,8 @@ impl TrackIndex {
         let counts = Self::counts(tracks.iter());
         Ok(Self {
             roots,
-            tracks,
+            search: crate::search::local::Index::new(&tracks),
+            tracks: tracks.into(),
             by_path,
             counts,
         })

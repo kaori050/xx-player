@@ -20,7 +20,7 @@
 
 XX Player indexes your music folders in SQLite and plays files where they are.
 It opens in a 90s Hi-Fi layout with a spectrum display and stereo level meters.
-Press `O` to cycle through 90s Hi-Fi, Minimal, Cassette Deck, and Vinyl, or `V` to fit the player into a small terminal pane.
+Press `O` to cycle through layouts, or `V` to fit the player into a small terminal pane.
 
 The library scans `.flac`, `.wav`, `.mp3`, `.ogg`, `.oga`, `.m4a`, `.alac`, `.aif`, `.aiff`, `.caf`, `.dsf`, and `.dff` files.
 Playback depends on the codec inside the file.
@@ -62,6 +62,14 @@ If the saved track is still available, the player loads it **paused** at the sav
 **Click once** to select a row. **Double-click** to perform its `Enter` action.
 Use the wheel to move through a list. In Settings, click `‹` or `›` to change a value.
 You can also click a tab, select an EQ band, or click the library header to go back one level.
+In **Queue**, drag a track to its new row or use `Shift+↑` and `Shift+↓` to move it. Playback
+continues from the current position and the new order is saved with the session.
+
+### Windows media controls
+
+Windows can send Play, Pause, Next, and Previous from media keys, headset buttons, and the system
+media panel while the terminal is in the background. The panel displays the current track's title,
+artist, and available cover. Letter shortcuts such as `N` and `P` work while the terminal has focus.
 
 ### Mouse playback controls
 
@@ -72,7 +80,8 @@ The main screen, Lyrics, and mini mode share the same playback controls.
 | `[\|◁]` / `[▷\|]` | Go back or skip to the next track. After three seconds, Back restarts the current track. Click again near the start to go to the previous track. |
 | `[  ▶  ]` / `[ \|\| ]` | Start the queue, resume, or pause. |
 | Progress bar | Click to seek. Drag to preview a time and release to jump there. Seeking works while paused. |
-| Volume | Click or drag the slider. Click `[−]` or `[+]`, or scroll over the volume controls, to adjust by five percentage points. |
+| Volume | Scroll over the volume controls or the volume value in Settings to adjust by one percentage point. Click the compact slider or its percentage to open the full scale. Click or drag on the scale, or scroll anywhere in the popup. Press `Esc` or click outside to close it. The `[−]` and `[+]` buttons also adjust by one point. |
+| `Output` | Click to see the active output and loaded profile. Click a device to switch, or use `↑`/`↓` and `Enter`. `F5` refreshes the list. |
 
 Narrow windows keep the volume buttons and hide the slider. Direct and Bit-perfect modes
 show the output mode in place of volume controls. Use your hardware volume control in those modes.
@@ -97,7 +106,7 @@ These shortcuts apply on the main screen. Inside a text field, letters go into t
 | `Space` | Pause or resume |
 | `N` / `P` | Next or previous track |
 | `Shift+←` / `Shift+→` | Seek back or forward five seconds |
-| `+` / `-` | Adjust DSP volume by five percentage points |
+| `+` / `-` | Adjust DSP volume by one percentage point |
 | `R` / `Z` | Cycle repeat modes (off, all, one) or toggle shuffle |
 | `/` | Search the local library. On a track, `Tab` appends it to the queue and keeps search open. `Enter` replaces the queue with that track and starts playback. |
 | `Shift+F` | Open [Find FLAC](#find-flac) |
@@ -200,8 +209,16 @@ The player shows the source format and the active output format separately.
 It requests the track's sample rate when the device supports it. If conversion is necessary,
 the output line shows the resampling step. XX Player uses Rubato for sample-rate conversion.
 
-To change devices, go to **Settings → Sound → Output device**, use `←` or `→` to highlight a device,
-then press `Enter` to apply it.
+Click **Output** in the playback panel for the device list. You can also use **Settings → Sound → Output device**,
+highlight a device with `←` or `→`, and press `Enter` to apply it.
+
+Each audio device remembers its volume, graphic or parametric EQ, selected AutoEQ profile,
+and Crossfeed level. **Default device** follows the system output and loads the profile of the
+endpoint the audio backend reports. An unconfigured output selected later starts at 20%,
+with flat EQ and Crossfeed off.
+Saved EQ presets are available on every output. If the current device disconnects, the player
+pauses and immediately saves the track position. You can select a new device from **Output** and
+press `Space` to resume from that position.
 
 **Gapless playback** is automatic. The player tries to decode about half a second of the next track
 in advance. If the next track is ready and can use the current output, it starts immediately after
@@ -299,8 +316,16 @@ and refuses playback when the exact format cannot open.
 
 ## Appearance and cover art
 
-Under **Settings → Appearance**, choose **90s Hi-Fi** (default), **Vinyl**, **Minimal**,
-or **Cassette Deck**. The cassette reels turn during playback and stay still with reduced motion.
+Under **Settings → Appearance → Layout**, choose how the main player displays the current track.
+Press `O` to cycle through the same options. In a narrow window, the layout appears under **Info**.
+
+| Layout | Display |
+| --- | --- |
+| 90s Hi-Fi (default) | Segmented clock and stereo meters |
+| Vinyl | Spinning record and track details |
+| Minimal | Static cover and a short track caption |
+| Cassette Deck | Turning reels and tape progress |
+| Lyrics Focus | Synced lyrics in the main player while you browse |
 The eleven palettes are Cyan (default), Green, Black, Pink, Red, Purple, Electric blue, Mint, Amber,
 Tangerine, and Lime. You can also change the language, startup mode, and vinyl animation.
 
@@ -480,8 +505,10 @@ cargo run --release --locked
 ### Settings and data
 
 XX Player stores `settings.toml` in the platform configuration directory and `library.sqlite3`
-and `session.toml` in its data directory. Settings are written atomically. Missing options
-receive defaults, and the player can recover individual invalid fields.
+in its data directory. The player writes the queue to `session.toml` and updates the playback
+position in `session.position.toml` while the queue stays the same. Both session files are
+written atomically in the background. Existing `session.toml` files are loaded automatically.
+Missing settings receive defaults, and the player can recover individual invalid fields.
 
 | Environment variable | Effect |
 | --- | --- |

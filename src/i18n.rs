@@ -293,6 +293,20 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         "vol" => &["Vol", "Громк.", "音量", "음량", "音量"],
         "src" => &["Source:", "Исходник:", "音源", "원본", "音源"],
         "out" => &["Output:", "Вывод:", "输出", "출력", "出力"],
+        "output_active" => &[
+            "Active output",
+            "Активный выход",
+            "当前输出",
+            "현재 출력",
+            "使用中の出力",
+        ],
+        "output_profile" => &[
+            "Loaded profile",
+            "Загруженный профиль",
+            "已加载配置",
+            "적용된 프로필",
+            "適用中のプロファイル",
+        ],
         "resampler" => &["resampler", "ресемплер", "重采样", "리샘플링", "リサンプリング"],
         "no_output" => &[
             "device not open",
@@ -307,6 +321,13 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "Enter 打开/播放 · 空格 暂停 · Shift+←/→ 跳转 · N/P 切歌 · / 搜索 · A 加入队列 · E 均衡器 · V 迷你 · S 设置 · ? 帮助 · Q 退出",
             "Enter 열기/재생 · Space 일시 정지 · Shift+←/→ 탐색 · N/P 곡 이동 · / 검색 · A 대기열 · E EQ · V 미니 · S 설정 · ? 도움말 · Q 종료",
             "Enter 開く/再生 · Space 一時停止 · Shift+←/→ シーク · N/P 曲送り · / 検索 · A キュー · E EQ · V ミニ · S 設定 · ? ヘルプ · Q 終了",
+        ],
+        "hint_queue_reorder" => &[
+            "Drag / Shift+↑↓ reorder · Enter play · D remove · Esc back",
+            "ЛКМ перетащить / Shift+↑↓ переместить · Enter играть · D удалить · Esc назад",
+            "拖动 / Shift+↑↓ 排序 · Enter 播放 · D 移除 · Esc 返回",
+            "드래그 / Shift+↑↓ 순서 변경 · Enter 재생 · D 제거 · Esc 뒤로",
+            "ドラッグ / Shift+↑↓ 並べ替え · Enter 再生 · D 削除 · Esc 戻る",
         ],
         // Сообщения
         "settings_error" => &[
@@ -393,6 +414,13 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "재생 오류",
             "再生エラー",
         ],
+        "output_disconnected" => &[
+            "Audio output disconnected. Playback paused.",
+            "Аудиовыход отключён. Воспроизведение на паузе.",
+            "音频输出已断开，播放已暂停。",
+            "오디오 출력이 연결 해제되어 재생이 일시 중지되었습니다.",
+            "オーディオ出力が切断され、再生を一時停止しました。",
+        ],
         "playlist_saved" => &[
             "Playlist saved",
             "Плейлист сохранён",
@@ -422,6 +450,13 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         ],
         // Поиск, ввод
         "search" => &["Search", "Поиск", "搜索", "검색", "検索"],
+        "searching_local" => &[
+            "Searching library…",
+            "Поиск в медиатеке…",
+            "正在搜索媒体库…",
+            "라이브러리 검색 중…",
+            "ライブラリを検索中…",
+        ],
         "hint_search" => &[
             "↑↓ select · Enter open/play · Tab enqueue track · Esc close",
             "↑↓ выбор · Enter открыть/играть · Tab трек в очередь · Esc закрыть",
@@ -1063,6 +1098,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "카세트 데크",
             "カセットデッキ",
         ],
+        "layout_lyrics_focus" => &["Lyrics Focus", "Текст песни", "歌词聚焦", "가사 중심", "歌詞フォーカス"],
         "motion_auto" => &[
             "auto (static where it flickers)",
             "авто (статично там, где мерцает)",

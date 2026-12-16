@@ -126,6 +126,41 @@ impl Default for EqSettings {
     }
 }
 
+impl EqSettings {
+    fn sanitize(&mut self) {
+        for gain in &mut self.gains_db {
+            *gain = crate::audio::eq::quantize_gain(*gain);
+        }
+        self.preamp_db = finite_clamp(self.preamp_db, -24.0, 12.0);
+        self.parametric_preamp = finite_clamp(self.parametric_preamp, -24.0, 12.0);
+        for filter in &mut self.filters {
+            filter.sanitize();
+        }
+    }
+}
+
+fn finite_clamp(value: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() { value.clamp(min, max) } else { 0.0 }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+struct DeviceProfile {
+    volume: f32,
+    eq: EqSettings,
+    crossfeed: u8,
+}
+
+impl Default for DeviceProfile {
+    fn default() -> Self {
+        Self {
+            volume: 0.20,
+            eq: EqSettings::default(),
+            crossfeed: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VisualSettings {
@@ -183,13 +218,36 @@ impl ColorScheme {
 pub enum LayoutStyle {
     Vinyl,
     #[default]
+    #[serde(alias = "cd_player", alias = "studio", alias = "crt", alias = "album_sleeve")]
     Hifi,
     Minimal,
     Cassette,
+    LyricsFocus,
 }
 
 impl LayoutStyle {
-    pub const ALL: &[Self] = &[Self::Vinyl, Self::Hifi, Self::Minimal, Self::Cassette];
+    pub const ALL: &[Self] = &[
+        Self::Vinyl,
+        Self::Hifi,
+        Self::Minimal,
+        Self::Cassette,
+        Self::LyricsFocus,
+    ];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Vinyl => "layout_vinyl",
+            Self::Hifi => "layout_hifi",
+            Self::Minimal => "layout_minimal",
+            Self::Cassette => "layout_cassette",
+            Self::LyricsFocus => "layout_lyrics_focus",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let current = Self::ALL.iter().position(|&layout| layout == self).unwrap_or_default();
+        Self::ALL[(current + 1) % Self::ALL.len()]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -347,6 +405,11 @@ pub struct Settings {
     pub volume: f32,
     /// Идентификатор устройства CPAL; `None` — устройство по умолчанию.
     pub device: Option<String>,
+    /// The actual endpoint whose settings are stored at the top level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_device: Option<String>,
+    /// Inactive endpoints. The empty key holds a legacy system-default profile.
+    device_profiles: BTreeMap<String, DeviceProfile>,
     pub wasapi_exclusive: bool,
     pub exclusive_output: bool,
     pub bit_perfect: bool,
@@ -374,6 +437,8 @@ impl Default for Settings {
             language: Lang::default(),
             volume: 0.8,
             device: None,
+            profile_device: None,
+            device_profiles: BTreeMap::new(),
             wasapi_exclusive: false,
             exclusive_output: false,
             bit_perfect: false,
@@ -396,6 +461,42 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn loaded_profile_device(&self) -> Option<&str> {
+        self.profile_device.as_deref()
+    }
+
+    pub fn activate_output_profile(&mut self, endpoint: &str, system_default: bool) {
+        let current = self.profile_device.as_deref().or(self.device.as_deref());
+        if current == Some(endpoint) {
+            self.profile_device = Some(endpoint.to_owned());
+            return;
+        }
+        let previous_key = current.unwrap_or_default().to_owned();
+        let next = self.device_profiles.remove(endpoint);
+        if next.is_none() && current.is_none() && system_default {
+            // Assign the old top-level default settings to the current endpoint on first use.
+            self.profile_device = Some(endpoint.to_owned());
+            return;
+        }
+        let next = next
+            .or_else(|| system_default.then(|| self.device_profiles.remove("")).flatten())
+            .unwrap_or_default();
+        let mut previous = DeviceProfile {
+            volume: std::mem::replace(&mut self.volume, next.volume),
+            eq: std::mem::replace(&mut self.eq, next.eq),
+            crossfeed: std::mem::replace(&mut self.crossfeed, next.crossfeed),
+        };
+        // The preset collection belongs to the player. The applied curve belongs to the output.
+        self.eq.user_presets = std::mem::take(&mut previous.eq.user_presets);
+        if let Some(name) = self.eq.preset.strip_prefix("user:")
+            && !self.eq.user_presets.iter().any(|preset| preset.name == name)
+        {
+            self.eq.preset = "custom".into();
+        }
+        self.device_profiles.insert(previous_key, previous);
+        self.profile_device = Some(endpoint.to_owned());
+    }
+
     pub fn prefer_exclusive(&self) -> bool {
         if cfg!(windows) {
             self.wasapi_exclusive
@@ -502,20 +603,17 @@ impl Settings {
     pub fn sanitize(&mut self) {
         self.bit_perfect &= cfg!(windows);
         self.dsd_dop &= cfg!(windows);
-        self.volume = self.volume.clamp(0.0, 1.0);
-        for g in &mut self.eq.gains_db {
-            *g = crate::audio::eq::quantize_gain(*g);
+        if self.device.as_deref() == Some("") {
+            self.device = None;
         }
-        self.eq.preamp_db = self.eq.preamp_db.clamp(-24.0, 12.0);
-        self.eq.parametric_preamp = if self.eq.parametric_preamp.is_finite() {
-            self.eq.parametric_preamp.clamp(-24.0, 12.0)
-        } else {
-            0.0
-        };
-        for filter in &mut self.eq.filters {
-            filter.sanitize();
-        }
+        self.volume = finite_clamp(self.volume, 0.0, 1.0);
+        self.eq.sanitize();
         self.crossfeed = self.crossfeed.min(3);
+        for profile in self.device_profiles.values_mut() {
+            profile.volume = finite_clamp(profile.volume, 0.0, 1.0);
+            profile.eq.sanitize();
+            profile.crossfeed = profile.crossfeed.min(3);
+        }
         self.visual.bands = self.visual.bands.clamp(4, 64);
         if self.visual.fps != 0 {
             self.visual.fps = self.visual.fps.clamp(5, 60);
@@ -609,6 +707,17 @@ mod tests {
         assert_eq!(s.appearance, AppearanceSettings::default());
         assert_eq!(s.appearance.layout, LayoutStyle::Hifi);
         assert_eq!(s.network.country, "FR");
+    }
+
+    #[test]
+    fn retired_layout_names_load_as_hi_fi() {
+        for layout in ["cd_player", "studio", "crt", "album_sleeve"] {
+            let text = format!("[appearance]\nlayout = '{layout}'\ncolor = 'pink'");
+            let (settings, warning) = Settings::parse_salvage(&text);
+            assert!(warning.is_none(), "{layout}: {warning:?}");
+            assert_eq!(settings.appearance.layout, LayoutStyle::Hifi);
+            assert_eq!(settings.appearance.color, ColorScheme::Pink);
+        }
     }
 
     #[test]

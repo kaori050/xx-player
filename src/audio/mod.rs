@@ -57,7 +57,11 @@ pub enum Command {
     SeekBy(f64),
     Stop,
     /// Сменить устройство (`None` — по умолчанию). Текущий трек продолжается с той же позиции.
-    SetDevice(Option<String>),
+    SetDevice {
+        device: Option<String>,
+        revision: u64,
+        pause_on_loss: bool,
+    },
     SetExclusive(bool),
     #[cfg(windows)]
     SetDop(bool),
@@ -71,6 +75,10 @@ pub type PlaybackBuffer = ringbuf::wrap::Obs<Arc<HeapRb<f32>>>;
 pub enum EngineEvent {
     /// Только наблюдение: UI не забирает звук и не меняет работу callback.
     PlaybackBuffer(Option<PlaybackBuffer>),
+    OutputLost {
+        path: PathBuf,
+        position: f64,
+    },
     Started(PathBuf),
     Advanced {
         from: PathBuf,
@@ -83,6 +91,7 @@ pub enum EngineEvent {
     },
     /// Новый поток устройства: отдаём потребителя копии для анализатора.
     AnalysisRing(HeapCons<f32>),
+    #[cfg(windows)]
     Notice(String),
 }
 
@@ -254,6 +263,7 @@ struct Engine {
     status: Arc<Mutex<Status>>,
     events: Sender<EngineEvent>,
     device_pref: Option<String>,
+    output_revision: u64,
     exclusive: bool,
     bit_perfect: bool,
     dop_enabled: bool,
@@ -272,8 +282,6 @@ struct Engine {
     mapped: Vec<f32>,
     draining: bool,
     ended_sent: bool,
-    last_device_try: Option<Instant>,
-    device_lost: bool,
 }
 
 impl Engine {
@@ -288,6 +296,7 @@ impl Engine {
             status,
             events,
             device_pref: device,
+            output_revision: 0,
             exclusive: false,
             bit_perfect: false,
             dop_enabled: false,
@@ -306,8 +315,6 @@ impl Engine {
             mapped: Vec::with_capacity(1 << 16),
             draining: false,
             ended_sent: false,
-            last_device_try: None,
-            device_lost: false,
         }
     }
 
@@ -395,8 +402,16 @@ impl Engine {
                 self.seek(pos + d);
             }
             Command::Stop => self.stop(),
-            Command::SetDevice(dev) => {
-                self.device_pref = dev;
+            Command::SetDevice {
+                device,
+                revision,
+                pause_on_loss,
+            } => {
+                if pause_on_loss || self.shared.device_error.load(Ordering::Acquire) {
+                    self.pause_for_output_loss();
+                }
+                self.device_pref = device;
+                self.output_revision = revision;
                 self.reopen_keep_position();
             }
             Command::SetExclusive(enabled) => {
@@ -526,7 +541,7 @@ impl Engine {
         } else if let output::Backend::NullFixed(r) = backend {
             (None, r, 2, true, "F32".to_string())
         } else {
-            let (device, fell_back) = output::find_device(self.device_pref.as_deref())?;
+            let device = output::find_device(self.device_pref.as_deref())?;
             #[cfg(windows)]
             anyhow::ensure!(
                 !exact_output || !output::is_asio(&device),
@@ -539,14 +554,8 @@ impl Engine {
                     "ALSA Exclusive requires a direct hardware (hw:) output device"
                 );
             }
-            if fell_back {
-                anyhow::ensure!(!exact_output, "Bit-perfect / DoP: selected device is unavailable");
-                self.emit(EngineEvent::Notice(
-                    "Выбранное устройство недоступно — используется устройство по умолчанию".into(),
-                ));
-            }
             #[cfg(windows)]
-            if self.use_exclusive() && !fell_back && !output::is_asio(&device) {
+            if self.use_exclusive() && !output::is_asio(&device) {
                 use cpal::traits::DeviceTrait;
                 let channels = if exact_output { want_ch } else { want_ch.clamp(2, 8) };
                 let dop = self.dop_active;
@@ -646,7 +655,8 @@ impl Engine {
         self.shared.out_rate.store(rate, Ordering::Relaxed);
         self.shared.out_channels.store(channels as u32, Ordering::Relaxed);
         self.shared.device_error.store(false, Ordering::Relaxed);
-        let state = CallbackState::new(cons, spare_cons, aprod, self.shared.clone(), channels, rate);
+        let mut state = CallbackState::new(cons, spare_cons, aprod, self.shared.clone(), channels, rate);
+        state.output_revision = self.output_revision;
         let (stream, info) = start(state)?;
         self.emit(EngineEvent::AnalysisRing(acons));
         self.emit(EngineEvent::PlaybackBuffer(Some(prod.observe())));
@@ -694,10 +704,7 @@ impl Engine {
             && (self.exact_output()
                 || (self.exclusive && output::backend_for(self.device_pref.as_deref()) == output::Backend::Cpal))
         {
-            self.close_output();
-            self.resamp = None;
-            self.flush(start);
-            self.set_track(path, dec, true);
+            self.park_track(path, dec, start);
             return Ok(());
         }
         let exact = if want_dop {
@@ -705,8 +712,14 @@ impl Engine {
         } else {
             self.bit_perfect.then(|| dec.require_exact_pcm()).transpose()?
         };
-        if dop_changed || self.target().is_none_or(|t| !t.compatible(src_rate, src_ch, exact)) {
-            self.open_output(src_rate, src_ch, exact)?;
+        if (dop_changed || self.target().is_none_or(|t| !t.compatible(src_rate, src_ch, exact)))
+            && let Err(error) = self.open_output(src_rate, src_ch, exact)
+        {
+            if !paused {
+                return Err(error);
+            }
+            self.park_track(path, dec, start);
+            return Ok(());
         }
         let (out_rate, out_ch) = {
             let o = self.out.as_mut().ok_or_else(|| anyhow!("нет вывода"))?;
@@ -760,6 +773,13 @@ impl Engine {
         self.fill()?;
         self.shared.paused.store(paused, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn park_track(&mut self, path: &Path, dec: Decoder, position: f64) {
+        self.close_output();
+        self.resamp = None;
+        self.flush(position);
+        self.set_track(path, dec, true);
     }
 
     fn set_track(&mut self, path: &Path, dec: Decoder, paused: bool) {
@@ -816,7 +836,6 @@ impl Engine {
 
     fn reopen(&mut self, paused: bool) {
         self.close_output();
-        self.device_lost = false;
         let Some(path) = self.path.clone() else { return };
         let pos = self.shared.position_secs();
         if let Err(e) = self.load(&path, pos, paused) {
@@ -830,50 +849,23 @@ impl Engine {
     }
 
     fn check_device(&mut self) {
-        if self.shared.device_error.load(Ordering::Relaxed) && !self.device_lost {
-            self.device_lost = true;
-            self.shared.paused.store(true, Ordering::Relaxed);
-            self.set_status(|s| {
-                if s.state == PlayState::Playing {
-                    s.state = PlayState::Paused
-                }
-            });
-            self.close_output();
-            if self.use_exclusive() {
-                self.device_lost = false;
-                self.emit(EngineEvent::Notice(
-                    "Устройство вывода пропало — нажмите Space для переподключения".into(),
-                ));
-                return;
-            }
-            self.emit(EngineEvent::Notice(
-                "Устройство вывода пропало — воспроизведение на паузе, пробую переподключиться…".into(),
-            ));
+        if self.shared.device_error.load(Ordering::Acquire) {
+            self.pause_for_output_loss();
         }
-        if self.device_lost {
-            let due = self
-                .last_device_try
-                .is_none_or(|t| t.elapsed() > Duration::from_secs(2));
-            if due {
-                self.last_device_try = Some(Instant::now());
-                let pos = self.shared.position_secs();
-                let res = match self.path.clone() {
-                    Some(p) if self.dec.is_some() => self.load(&p, pos, true),
-                    _ => self.open_output(48_000, 2, None),
-                };
-                if res.is_ok() {
-                    self.device_lost = false;
-                    let name = self
-                        .out
-                        .as_ref()
-                        .map(|o| o.info.device_name.clone())
-                        .unwrap_or_default();
-                    self.emit(EngineEvent::Notice(format!(
-                        "Вывод восстановлен: {name}. Нажмите Space для продолжения"
-                    )));
-                }
-            }
+    }
+
+    fn pause_for_output_loss(&mut self) {
+        let was_paused = self.shared.paused.swap(true, Ordering::AcqRel);
+        let had_output = self.out.is_some();
+        self.close_output();
+        if was_paused && !had_output {
+            return;
         }
+        let Some(path) = self.path.clone() else { return };
+        let position = self.shared.position_secs();
+        self.flush(position);
+        self.set_status(|s| s.state = PlayState::Paused);
+        self.emit(EngineEvent::OutputLost { path, position });
     }
 
     fn target(&self) -> Option<Target> {
@@ -1082,8 +1074,8 @@ mod tests {
         use cpal::traits::DeviceTrait;
         let id = std::env::var("XX_PLAYER_TEST_DEVICE").unwrap();
         assert_eq!(output::backend_for(Some(&id)), output::Backend::Cpal);
-        assert!(!output::find_device(Some(&id)).unwrap().1);
-        assert_ne!(output::find_device(None).unwrap().0.id().unwrap().to_string(), id);
+        assert_eq!(output::find_device(Some(&id)).unwrap().id().unwrap().to_string(), id);
+        assert_ne!(output::find_device(None).unwrap().id().unwrap().to_string(), id);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("silence.flac");
         crate::testgen::write_flac(&path, 48000, 16, 2, &vec![0.0; 48000 * 2 * 4], &[]).unwrap();

@@ -55,6 +55,8 @@ pub struct Shared {
     pub next_gain_db: AtomicF32,
     pub(super) boundary: AtomicU8,
     pub eq: EqParams,
+    /// The UI advances this before publishing settings for a different output.
+    pub(crate) output_revision: AtomicU64,
 
     /// Сброс буферов: движок увеличивает `flush_gen`, callback очищает очередь и отвечает `flush_ack`.
     pub flush_gen: AtomicU64,
@@ -91,6 +93,7 @@ impl Default for Shared {
             next_gain_db: AtomicF32::new(0.0),
             boundary: AtomicU8::new(EMPTY),
             eq: EqParams::default(),
+            output_revision: AtomicU64::new(0),
             flush_gen: AtomicU64::new(0),
             flush_ack: AtomicU64::new(0),
             frames_played: AtomicU64::new(0),
@@ -188,6 +191,7 @@ pub struct CallbackState {
     /// Фиксируется при создании потока, чтобы смена настроек не затронула уже открытый вывод.
     pub(super) bit_perfect: bool,
     pub(super) dop: bool,
+    pub(super) output_revision: u64,
     dop_phase: bool,
     seen_flush: u64,
     gain: f32,
@@ -224,9 +228,10 @@ impl CallbackState {
             channels: channels.max(1),
             bit_perfect: false,
             dop: false,
+            output_revision: 0,
             dop_phase: false,
             seen_flush,
-            gain: 1.0,
+            gain: shared.volume.load().clamp(0.0, 1.0) * db_to_lin(shared.pre_gain_db.load()),
             pause_gain: if paused { 0.0 } else { 1.0 },
             // ~10 мс плавного входа/выхода из паузы.
             pause_step: 1.0 / (0.010 * sample_rate.max(1) as f32),
@@ -261,12 +266,13 @@ impl CallbackState {
             sh.boundary.store(EMPTY, Ordering::Release);
         }
 
+        let superseded = self.output_revision != sh.output_revision.load(Ordering::SeqCst);
         let paused = sh.paused.load(Ordering::Relaxed);
         if self.dop {
-            self.render_dop(out, paused);
+            self.render_dop(out, paused || superseded);
             return;
         }
-        if paused && (self.bit_perfect || self.pause_gain <= 0.0) {
+        if superseded || (paused && (self.bit_perfect || self.pause_gain <= 0.0)) {
             out.fill(0.0);
             return;
         }
@@ -398,6 +404,10 @@ impl CallbackState {
             out[offset..offset + len].copy_from_slice(block);
             offset += len;
         }
+        // A switch can arrive halfway through a callback, after the initial check.
+        if self.output_revision != sh.output_revision.load(Ordering::SeqCst) {
+            out.fill(0.0);
+        }
     }
 
     fn render_dop(&mut self, out: &mut [f32], paused: bool) {
@@ -475,6 +485,23 @@ mod tests {
         prod.push_slice(&input);
         cb.render(&mut output);
         assert_eq!(output, input);
+    }
+
+    #[test]
+    fn superseded_output_does_not_play_with_the_new_profile() {
+        let (mut prod, mut cb, _, sh) = setup(2);
+        sh.output_revision.store(1, Ordering::SeqCst);
+        sh.volume.store(0.7);
+        let input = [0.25; 4];
+        prod.push_slice(&input);
+        let mut out = [1.0; 4];
+        cb.render(&mut out);
+        assert_eq!(out, [0.0; 4]);
+        assert_eq!(sh.frames_played.load(Ordering::Relaxed), 0);
+        assert_eq!(cb.cons.occupied_len(), input.len());
+        cb.output_revision = 1;
+        cb.render(&mut out);
+        assert!(out.iter().all(|sample| *sample > 0.0));
     }
 
     #[test]

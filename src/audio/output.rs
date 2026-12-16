@@ -180,8 +180,26 @@ pub fn device_name(d: &Device) -> String {
         .unwrap_or_else(|_| "?".into())
 }
 
-/// Найти устройство по id; при неудаче — устройство по умолчанию (второй элемент `true`).
-pub fn find_device(pref: Option<&str>) -> Result<(Device, bool)> {
+/// Resolve the system default without letting an already-open stream follow it implicitly.
+pub fn default_output_id() -> Option<String> {
+    match backend_for(None) {
+        Backend::Cpal => Some(cpal::default_host().default_output_device()?.id().ok()?.to_string()),
+        Backend::Null => Some(NULL_ID.into()),
+        Backend::NoDevice => None,
+        Backend::NullFixed(rate) => Some(format!("{NULL_ID}@{rate}")),
+    }
+}
+
+pub fn output_is_available(id: &str) -> bool {
+    match backend_for(Some(id)) {
+        Backend::Null | Backend::NullFixed(_) => true,
+        Backend::NoDevice => false,
+        Backend::Cpal => find_device(Some(id)).is_ok(),
+    }
+}
+
+/// A pinned endpoint must never open a different device with its DSP profile.
+pub fn find_device(pref: Option<&str>) -> Result<Device> {
     let host = cpal::default_host();
     if let Some(id) = pref {
         #[cfg(all(windows, feature = "asio"))]
@@ -191,30 +209,30 @@ pub fn find_device(pref: Option<&str>) -> Result<(Device, bool)> {
             let asio = cpal::host_from_id(cpal::HostId::Asio)?;
             return asio
                 .device_by_id(&parsed)
-                .map(|d| (d, false))
                 .ok_or_else(|| anyhow!("ASIO device is unavailable"));
         }
         if let Ok(parsed) = id.parse()
             && let Some(d) = host.device_by_id(&parsed)
         {
-            return Ok((d, false));
+            return Ok(d);
         }
         if let Ok(devs) = host.output_devices() {
             for d in devs {
                 if d.id().map(|i| i.to_string()).ok().as_deref() == Some(id) {
-                    return Ok((d, false));
+                    return Ok(d);
                 }
             }
         }
-        let d = host
-            .default_output_device()
-            .ok_or_else(|| anyhow!("нет устройства вывода"))?;
-        return Ok((d, true));
+        // Some hosts expose a virtual default endpoint separately from enumeration.
+        if let Some(device) = host.default_output_device()
+            && device.id().map(|value| value.to_string()).ok().as_deref() == Some(id)
+        {
+            return Ok(device);
+        }
+        return Err(anyhow!("Selected output device is unavailable"));
     }
-    let d = host
-        .default_output_device()
-        .ok_or_else(|| anyhow!("нет устройства вывода"))?;
-    Ok((d, false))
+    host.default_output_device()
+        .ok_or_else(|| anyhow!("нет устройства вывода"))
 }
 
 #[cfg(windows)]
@@ -342,7 +360,7 @@ where
             },
             move |err: cpal::Error| match err.kind() {
                 ErrorKind::Xrun | ErrorKind::RealtimeDenied => {}
-                _ => err_shared.device_error.store(true, Ordering::Relaxed),
+                _ => err_shared.device_error.store(true, Ordering::Release),
             },
             None,
         )

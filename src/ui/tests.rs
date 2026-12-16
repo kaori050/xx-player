@@ -193,6 +193,125 @@ fn mouse_controls_playback_and_seeks_while_paused() {
 }
 
 #[test]
+fn queue_reorders_with_mouse_and_keyboard_without_restarting_playback() {
+    use super::acceptance::wait_for;
+    use crate::app::NarrowTab;
+    use crate::audio::PlayState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+    let files: Vec<_> = ["alpha.wav", "bravo.wav", "charlie.wav", "delta.wav"]
+        .iter()
+        .map(|name| {
+            let path = dir.path().join(name);
+            testgen::write_wav_sine(&path, 44_100, 16, 2, 8.0, 330.0).unwrap();
+            path
+        })
+        .collect();
+    app.queue = files.clone();
+    super::keys::select_tab(&mut app, NarrowTab::Queue);
+    app.play_index(1);
+    wait_for(&mut app, "playback before reorder", 4, |a| a.engine.position() >= 0.3);
+    let before = app.engine.position();
+    let frame = render(&mut app, 110, 22);
+    let (from_x, from_y) = position(&frame, "delta.wav");
+    let (to_x, to_y) = position(&frame, "charlie.wav");
+
+    assert!(click(&mut app, from_x, from_y));
+    pointer(&mut app, from_x, from_y, MouseEventKind::Up(MouseButton::Left));
+    // Grabbing a just-selected row should not start playing it as a double-click.
+    assert!(click(&mut app, from_x, from_y));
+    assert!(pointer(&mut app, to_x, to_y, MouseEventKind::Drag(MouseButton::Left)));
+    let preview = render(&mut app, 110, 22);
+    assert!(preview.lines().nth(to_y as usize).unwrap().contains('↑'), "{preview}");
+    assert_eq!(app.queue, files);
+    assert_eq!(app.current, Some(1));
+    assert!(pointer(&mut app, to_x, to_y, MouseEventKind::Up(MouseButton::Left)));
+    assert_eq!(
+        app.queue,
+        [&files[0], &files[1], &files[3], &files[2]].map(|p| p.clone())
+    );
+    assert_eq!(app.current, Some(1));
+
+    let frame = render(&mut app, 110, 22);
+    let (x, y) = position(&frame, "bravo.wav");
+    assert!(click(&mut app, x, y));
+    assert!(!pointer(&mut app, 100, y, MouseEventKind::Up(MouseButton::Left)));
+    keys::handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    assert_eq!(app.current, Some(2));
+    assert_eq!(app.level().sel, 2);
+    assert_eq!(app.status.path.as_ref(), Some(&files[1]));
+    assert!(app.engine.position() >= before);
+    assert_eq!(app.status.state, PlayState::Playing);
+
+    // Move the playing occurrence back above Delta from the narrow Queue tab as well.
+    let frame = render(&mut app, 65, 20);
+    let (x, y) = position(&frame, "bravo.wav");
+    let (to_x, to_y) = position(&frame, "delta.wav");
+    assert!(click(&mut app, x, y));
+    assert!(pointer(&mut app, to_x, to_y, MouseEventKind::Up(MouseButton::Left)));
+    assert_eq!(app.current, Some(1));
+
+    key(&mut app, KeyCode::Char('n'));
+    wait_for(&mut app, "new next track", 4, |a| {
+        a.status.path.as_ref() == Some(&files[3]) && Session::load(&a.paths.session_file()).queue == a.queue
+    });
+    assert_eq!(Session::load(&app.paths.session_file()).queue, app.queue);
+    let frame = render(&mut app, 65, 20);
+    let (x, y) = position(&frame, "alpha.wav");
+    for _ in 0..2 {
+        assert!(click(&mut app, x, y));
+        pointer(&mut app, x, y, MouseEventKind::Up(MouseButton::Left));
+    }
+    wait_for(&mut app, "double-click plays queue row", 4, |a| {
+        a.status.path.as_ref() == Some(&files[0])
+    });
+}
+
+#[test]
+fn output_picker_opens_with_no_stream_and_supports_mouse_and_keyboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+
+    for (screen, size) in [(Screen::Main, (76, 20)), (Screen::Mini, (36, 8))] {
+        app.screen = screen;
+        let frame = render(&mut app, size.0, size.1);
+        let (x, y) = position(&frame, "Output:");
+        assert!(click(&mut app, x, y));
+        let frame = render(&mut app, size.0, size.1);
+        assert!(frame.contains("Active output · device not open"), "{frame}");
+        assert!(frame.contains("Loaded profile"), "{frame}");
+        assert!(frame.contains("✓ System default"), "{frame}");
+
+        key(&mut app, KeyCode::F(5));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert!(!app.output_picker);
+        assert_eq!(app.settings.device.as_deref(), Some(crate::audio::output::NULL_ID));
+
+        let frame = render(&mut app, size.0, size.1);
+        let (x, y) = position(&frame, "Output:");
+        assert!(click(&mut app, x, y));
+        let frame = render(&mut app, size.0, size.1);
+        assert!(click(&mut app, 0, 0));
+        assert!(!app.output_picker);
+        assert_eq!(app.settings.device.as_deref(), Some(crate::audio::output::NULL_ID));
+        assert!(frame.contains("Output device"), "{frame}");
+
+        let frame = render(&mut app, size.0, size.1);
+        let (x, y) = position(&frame, "Output:");
+        assert!(click(&mut app, x, y));
+        let frame = render(&mut app, size.0, size.1);
+        let (x, y) = position(&frame, "System default");
+        assert!(click(&mut app, x, y));
+        assert!(!app.output_picker);
+        assert!(app.settings.device.is_none());
+    }
+}
+
+#[test]
 fn playback_and_volume_groups_move_independently_and_persist() {
     use crate::config::{
         ControlAlignment::{self, Center, Left, Right},
@@ -237,7 +356,7 @@ fn playback_and_volume_groups_move_independently_and_persist() {
     assert_eq!(buttons_x, 1 + (108 - 17) / 2);
     assert_eq!(position(&frame, "Vol ").0, 1);
     assert!(click(&mut app, volume_x, y));
-    assert_eq!(app.settings.volume, 0.85);
+    assert_eq!(app.settings.volume, 0.81);
 
     for (screen, width, height) in [(Screen::Main, 110, 27), (Screen::Mini, 30, 8), (Screen::Lyrics, 60, 24)] {
         app.screen = screen;
@@ -277,23 +396,25 @@ fn playback_and_volume_groups_move_independently_and_persist() {
 fn mouse_volume_buttons_slider_wheel_and_overlays() {
     use crate::config::OutputMode;
     use crate::i18n::Lang;
+    const WIDE: u16 = 180;
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(paths(dir.path()), false, false).unwrap();
     key(&mut app, KeyCode::Esc);
+    app.set_volume(0.5);
     for &lang in Lang::ALL {
         app.set_language(lang);
-        let frame = render(&mut app, 110, 24);
+        let frame = render(&mut app, WIDE, 24);
         let (minus, y) = position(&frame, "[−]");
         let (plus, _) = position(&frame, "[+]");
-        assert!(click(&mut app, minus + 3, y));
-        assert_eq!(app.settings.volume, 0.0);
-        render(&mut app, 110, 24);
-        assert!(pointer(&mut app, plus - 1, y, MouseEventKind::Drag(MouseButton::Left)));
-        assert_eq!(app.settings.volume, 1.0);
-        assert!(pointer(&mut app, minus + 13, y, MouseEventKind::Up(MouseButton::Left)));
+        let start = minus + 3;
+        assert_eq!(plus - start, 21);
+        assert!(click(&mut app, start + 10, y));
+        assert!(app.mouse.volume_picker);
         assert_eq!(app.shared.volume.load(), 0.5);
+        key(&mut app, KeyCode::Esc);
+        render(&mut app, WIDE, 24);
         assert!(pointer(&mut app, plus + 5, y, MouseEventKind::ScrollUp));
-        assert_eq!(app.settings.volume, 0.55);
+        assert_eq!(app.settings.volume, 0.51);
         assert!(pointer(&mut app, minus + 5, y, MouseEventKind::ScrollDown));
         assert_eq!(app.settings.volume, 0.5);
     }
@@ -302,12 +423,51 @@ fn mouse_volume_buttons_slider_wheel_and_overlays() {
         let frame = render(&mut app, w, h);
         let (x, y) = position(&frame, "[+]");
         assert!(click(&mut app, x + 1, y));
-        assert_eq!(app.settings.volume, 0.55);
+        assert_eq!(app.settings.volume, 0.51);
         let (x, y) = position(&frame, "[−]");
         assert!(click(&mut app, x + 1, y));
         assert_eq!(app.settings.volume, 0.5);
+        assert!(pointer(&mut app, x, y, MouseEventKind::ScrollUp));
+        assert_eq!(app.settings.volume, 0.51);
+        assert!(pointer(&mut app, x, y, MouseEventKind::ScrollDown));
+        assert_eq!(app.settings.volume, 0.5);
+        assert!(!app.mouse.volume_picker);
     }
     app.screen = Screen::Main;
+    app.set_language(Lang::En);
+    let frame = render(&mut app, WIDE, 24);
+    let (x, y) = position(&frame, "50%");
+    assert!(click(&mut app, x, y));
+    let frame = render(&mut app, WIDE, 24);
+    let (x, y) = position(&frame, "Volume · 50%");
+    let _ = pointer(&mut app, x, y, MouseEventKind::Moved);
+    assert!(pointer(&mut app, x, y, MouseEventKind::ScrollUp));
+    assert_eq!(app.settings.volume, 0.51);
+    assert!(pointer(&mut app, x, y, MouseEventKind::ScrollDown));
+    assert_eq!(app.settings.volume, 0.5);
+    assert!(!pointer(&mut app, 1, 1, MouseEventKind::ScrollUp));
+    assert_eq!(app.settings.volume, 0.5);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('+'));
+    assert_eq!(app.settings.volume, 0.51);
+    key(&mut app, KeyCode::Char('-'));
+    assert_eq!(app.settings.volume, 0.5);
+    key(&mut app, KeyCode::Char('s'));
+    app.settings_sel = keys::settings_items()
+        .iter()
+        .position(|i| *i == keys::SettingItem::Volume)
+        .unwrap();
+    key(&mut app, KeyCode::Right);
+    assert_eq!(app.settings.volume, 0.51);
+    key(&mut app, KeyCode::Left);
+    assert_eq!(app.settings.volume, 0.5);
+    let frame = render(&mut app, 110, 24);
+    let (x, y) = position(&frame, "‹ 50% ›");
+    assert!(pointer(&mut app, x + 2, y, MouseEventKind::ScrollUp));
+    assert_eq!(app.settings.volume, 0.51);
+    assert!(pointer(&mut app, x + 2, y, MouseEventKind::ScrollDown));
+    assert_eq!(app.settings.volume, 0.5);
+    key(&mut app, KeyCode::Esc);
     let frame = render(&mut app, 110, 24);
     let (x, y) = position(&frame, "[+]");
     key(&mut app, KeyCode::Char('m'));
@@ -322,6 +482,34 @@ fn mouse_volume_buttons_slider_wheel_and_overlays() {
         assert!(!click(&mut app, x, y));
         assert!(!pointer(&mut app, x, y, MouseEventKind::ScrollDown));
         assert_eq!(app.settings.volume, 0.5);
+    }
+}
+
+#[test]
+fn compact_volume_picker_supports_every_percentage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+    for (screen, w, h, columns) in [(Screen::Main, 180, 24, 101), (Screen::Mini, 30, 8, 28)] {
+        app.screen = screen;
+        app.set_volume(0.20);
+        let frame = render(&mut app, w, h);
+        let (x, y) = position(&frame, "20%");
+        assert!(click(&mut app, x, y));
+        assert_eq!(app.settings.volume, 0.20);
+        let frame = render(&mut app, w, h);
+        let (thumb, top) = position(&frame, "●");
+        let left = thumb - 20;
+        assert!(click(&mut app, left, top));
+        for point in 0..=100 {
+            let x = left + point % columns;
+            let y = top + point / columns;
+            pointer(&mut app, x, y, MouseEventKind::Drag(MouseButton::Left));
+            assert_eq!(app.settings.volume, f32::from(point) / 100.0);
+            assert_eq!(position(&render(&mut app, w, h), "●"), (x, y));
+        }
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.mouse.volume_picker);
     }
 }
 
@@ -471,6 +659,38 @@ fn large_library_startup() {
     );
     assert_eq!(app.by_path.len(), 50_000);
     assert_eq!(app.track(&app.tracks[42000].path), Some(&app.tracks[42000]));
+
+    app.push_nav(Nav::AllTracks);
+    let rows = app.items();
+    app.enqueue(vec![app.tracks[0].path.clone()]);
+    let start = Instant::now();
+    assert!(std::sync::Arc::ptr_eq(&rows, &app.items()));
+    eprintln!("All Tracks cache after a queue change: {:?}", start.elapsed());
+
+    app.open_search();
+    app.search.as_mut().unwrap().input.text = "zzzz-no-match-999".into();
+    let start = Instant::now();
+    app.update_search();
+    let submitted = start.elapsed();
+    while app.search.as_ref().unwrap().pending.is_some() && start.elapsed() < Duration::from_secs(2) {
+        app.tick();
+        std::thread::yield_now();
+    }
+    assert!(app.search.as_ref().unwrap().pending.is_none());
+    assert!(app.search.as_ref().unwrap().hits.is_empty());
+    eprintln!(
+        "local search submitted in {submitted:?}, completed in {:?}",
+        start.elapsed()
+    );
+
+    let files = app.tracks.iter().map(|track| track.path.clone()).collect();
+    app.enqueue(files);
+    app.save_session();
+    let start = Instant::now();
+    app.save_session();
+    eprintln!("position checkpoint submitted in {:?}", start.elapsed());
+    app.shutdown();
+    assert_eq!(Session::load(&app.paths.session_file()).queue.len(), 50_001);
 }
 
 pub(super) fn type_text(app: &mut App, s: &str) {
@@ -687,6 +907,9 @@ fn library_flow_search_queue_mini_and_session() {
     type_text(&mut app, "sweep");
     assert!(!app.quit);
     assert_eq!(app.screen, Screen::Main);
+    super::acceptance::wait_for(&mut app, "local search results", 4, |a| {
+        a.search.as_ref().is_some_and(|s| s.pending.is_none())
+    });
     let hits = &app.search.as_ref().unwrap().hits;
     assert!(
         hits.iter().any(|h| h.kind_label == "album"),
@@ -797,7 +1020,7 @@ fn library_flow_search_queue_mini_and_session() {
 
     // Сессия: сохранить и восстановить на паузе.
     app.current = Some(1);
-    app.save_session();
+    app.shutdown();
     let saved = Session::load(&app.paths.session_file());
     assert_eq!(saved.queue, q);
     assert_eq!(saved.current, Some(1));
@@ -809,6 +1032,26 @@ fn library_flow_search_queue_mini_and_session() {
     assert_eq!(app2.current, Some(1));
     assert_eq!(app2.repeat, Repeat::All);
     assert_eq!(app2.screen, Screen::Main);
+}
+
+#[test]
+fn local_search_enter_uses_latest_query_while_results_are_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library_app(dir.path());
+    let path = app.tracks.iter().find(|t| t.title == "Ля 440").unwrap().path.clone();
+
+    key(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "sweep");
+    keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_text(&mut app, "ля 440");
+    assert!(app.search.as_ref().unwrap().pending.is_some());
+    key(&mut app, KeyCode::Enter);
+    assert!(app.queue.is_empty());
+    super::acceptance::wait_for(&mut app, "play latest search result", 4, |a| {
+        a.status.path.as_ref() == Some(&path)
+    });
+    assert!(app.search.is_none());
+    assert_eq!(app.queue, [path]);
 }
 
 #[test]
@@ -861,10 +1104,12 @@ pub(super) fn library_app(dir: &std::path::Path) -> App {
 
 #[test]
 fn all_color_layout_combinations_render() {
+    use crate::app::NarrowTab;
     use crate::config::{ColorScheme, LayoutStyle};
     let dir = tempfile::tempdir().unwrap();
     let mut app = library_app(dir.path());
     app.set_language(crate::i18n::Lang::Ru);
+    app.narrow_tab = NarrowTab::Info;
     // Включить трек, чтобы панели показывали данные.
     let first = app.tracks[0].path.clone();
     app.queue = vec![first];
@@ -872,7 +1117,7 @@ fn all_color_layout_combinations_render() {
     for truecolor in [true, false] {
         app.truecolor = truecolor;
         for &c in ColorScheme::ALL {
-            for l in [LayoutStyle::Vinyl, LayoutStyle::Hifi, LayoutStyle::Minimal] {
+            for &l in LayoutStyle::ALL {
                 app.settings.appearance.color = c;
                 app.settings.appearance.layout = l;
                 for (w, h) in [(140, 40), (100, 30), (60, 20), (40, 12), (24, 6)] {
@@ -882,13 +1127,53 @@ fn all_color_layout_combinations_render() {
                 let s = render(&mut app, 140, 40);
                 match l {
                     LayoutStyle::Hifi => assert!(s.contains("XX-90") && s.contains("┏━┓"), "{s}"),
-                    LayoutStyle::Vinyl => assert!(s.contains("Винил"), "{s}"),
                     LayoutStyle::Minimal => assert!(!s.contains("Винил") && !s.contains("XX-90")),
-                    LayoutStyle::Cassette => assert!(s.contains("Кассетная дека")),
+                    _ => assert!(s.contains(app.t(l.label_key())), "{s}"),
                 }
             }
         }
     }
+}
+
+#[test]
+fn layout_cycle_and_lyrics_panel_in_the_library() {
+    use super::acceptance::wait_for;
+    use crate::config::{LayoutStyle, Settings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+    let order = [
+        LayoutStyle::Minimal,
+        LayoutStyle::Cassette,
+        LayoutStyle::LyricsFocus,
+        LayoutStyle::Vinyl,
+        LayoutStyle::Hifi,
+    ];
+    for layout in order {
+        key(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.settings.appearance.layout, layout);
+        let (saved, warning) = Settings::load(&paths(dir.path()).settings_file());
+        assert!(warning.is_none());
+        assert_eq!(saved.appearance.layout, layout);
+    }
+
+    app.settings.appearance.layout = LayoutStyle::LyricsFocus;
+    let audio = dir.path().join("lyrics.wav");
+    testgen::write_wav_sine(&audio, 44_100, 16, 2, 4.0, 440.0).unwrap();
+    std::fs::write(
+        audio.with_extension("lrc"),
+        "[00:00.00] First line\n[00:03.00] Next line",
+    )
+    .unwrap();
+    app.queue.push(audio);
+    app.play_index(0);
+    wait_for(&mut app, "lyrics in the main panel", 4, |app| {
+        !app.lyrics.lines.is_empty()
+    });
+    assert_eq!(app.screen, Screen::Main);
+    let frame = render(&mut app, 120, 26);
+    assert!(frame.contains("First line") && frame.contains("Next line"), "{frame}");
 }
 
 #[test]
@@ -984,7 +1269,7 @@ fn bit_perfect_needs_enter_and_preserves_user_settings() {
     key(&mut app, KeyCode::Enter);
     assert!(app.settings.bit_perfect);
     assert!(render(&mut app, 120, 40).contains("Exclusive"));
-    app.change_volume(-0.2);
+    app.change_volume(-20);
     for item in [keys::SettingItem::WasapiExclusive, keys::SettingItem::Mode] {
         app.settings_sel = items.iter().position(|i| *i == item).unwrap();
         key(&mut app, KeyCode::Enter);
@@ -1017,6 +1302,195 @@ fn wasapi_setting_is_opt_in_persistent_and_independent_of_dsp() {
     assert_eq!(saved.output_mode, mode);
     app.reset_settings();
     assert!(!app.settings.wasapi_exclusive);
+}
+
+#[test]
+fn selected_audio_outputs_restore_individual_profiles_after_restart() {
+    use super::acceptance::wait_for;
+    use crate::audio::{autoeq::PROFILES, output::DeviceEntry};
+    use crate::config::Settings;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app_paths = paths(dir.path());
+    // The existing settings become the initial profile without a migration step.
+    std::fs::create_dir_all(&app_paths.config_dir).unwrap();
+    std::fs::write(
+        app_paths.settings_file(),
+        "volume = 0.35\ncrossfeed = 2\n[eq]\nenabled = false\n",
+    )
+    .unwrap();
+    let devices = [
+        DeviceEntry {
+            id: "xx:null@48000".into(),
+            name: "Headphones".into(),
+        },
+        DeviceEntry {
+            id: "xx:null@96000".into(),
+            name: "DAC".into(),
+        },
+    ];
+    let mut app = App::new(app_paths.clone(), false, false).unwrap();
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('s'));
+    app.devices = devices.to_vec();
+    let items = keys::settings_items();
+    let device_row = items.iter().position(|v| *v == keys::SettingItem::Device).unwrap();
+    let crossfeed_row = items.iter().position(|v| *v == keys::SettingItem::Crossfeed).unwrap();
+
+    app.save_user_preset("Desk");
+    app.settings_sel = device_row;
+    key(&mut app, KeyCode::Right);
+    assert_eq!(app.settings.volume, 0.35);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.shared.volume.load(), 0.20);
+    assert_eq!(app.shared.crossfeed.load(), 0.0);
+    let (name, profile) = PROFILES[0];
+    app.load_autoeq(name, profile).unwrap();
+    app.set_volume(0.07);
+    app.settings_sel = crossfeed_row;
+    key(&mut app, KeyCode::Right);
+    let headphones_eq = app.settings.eq.clone();
+    let headphones_gains = app.shared.eq.gains();
+    assert_eq!(app.shared.crossfeed.load(), 0.12);
+
+    let track = dir.path().join("switch.wav");
+    testgen::write_wav_sine(&track, 44_100, 16, 2, 6.0, 440.0).unwrap();
+    app.queue.push(track);
+    app.play_index(0);
+    wait_for(&mut app, "headphone playback", 4, |a| a.engine.position() >= 0.2);
+    let before = app.engine.position();
+    app.settings_sel = device_row;
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.settings.device.as_deref(), Some(devices[1].id.as_str()));
+    wait_for(&mut app, "DAC playback", 4, |a| {
+        a.status.output.as_ref().is_some_and(|o| o.sample_rate == 96_000) && a.engine.position() >= before + 0.05
+    });
+    assert!(!app.settings.eq.parametric);
+    app.eq_adjust(5, 3.0);
+    app.set_volume(0.42);
+    app.shutdown();
+    drop(app);
+
+    let mut app = App::new(app_paths.clone(), false, false).unwrap();
+    assert_eq!(app.shared.volume.load(), 0.42);
+    assert_eq!(app.shared.eq.gains()[5], 3.0);
+    // Device enumeration order can change between launches.
+    app.devices = devices.into_iter().rev().collect();
+    app.select_device(2);
+    assert_eq!(app.shared.volume.load(), 0.07);
+    assert_eq!(app.shared.crossfeed.load(), 0.12);
+    assert_eq!(app.shared.eq.gains(), headphones_gains);
+    assert_eq!(app.settings.eq, headphones_eq);
+    app.select_device(0);
+    assert_eq!(app.shared.volume.load(), 0.35);
+    assert_eq!(app.shared.crossfeed.load(), 0.21);
+    assert!(!app.settings.eq.enabled);
+    assert_eq!(app.settings.eq.user_presets[0].name, "Desk");
+
+    let (saved, warning) = Settings::load(&app_paths.settings_file());
+    assert!(warning.is_none());
+    assert_eq!(saved, app.settings);
+}
+
+#[test]
+fn system_output_switch_restores_profiles_and_disconnect_saves_paused_position() {
+    use super::acceptance::wait_for;
+    use crate::audio::{PlayState, output::DeviceEntry};
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    let headphones = "xx:null@48000";
+    let dac = "xx:null@96000";
+    app.follow_system_output(Some(headphones.into()), true);
+    app.set_volume(0.08);
+    app.eq_adjust(5, 2.0);
+    app.settings.crossfeed = 1;
+    app.apply_audio_settings();
+    app.follow_system_output(Some(dac.into()), true);
+    app.set_volume(0.44);
+    app.eq_adjust(5, -3.0);
+    app.settings.crossfeed = 3;
+    app.apply_audio_settings();
+
+    let track = dir.path().join("audio.wav");
+    testgen::write_wav_sine(&track, 44_100, 16, 2, 8.0, 440.0).unwrap();
+    app.queue.push(track.clone());
+    app.play_index(0);
+    wait_for(&mut app, "playback over DAC", 4, |a| a.engine.position() >= 0.3);
+    let before = app.engine.position();
+    app.follow_system_output(Some(headphones.into()), true);
+    wait_for(&mut app, "system switched while playing", 4, |a| {
+        a.status.state == PlayState::Playing
+            && a.status.output.as_ref().is_some_and(|o| o.sample_rate == 48_000)
+            && a.engine.position() >= before + 0.04
+    });
+    assert!(app.settings.device.is_none());
+    assert_eq!(app.shared.volume.load(), 0.08);
+    assert_eq!(app.shared.eq.gains()[5], 2.0);
+    assert_eq!(app.shared.crossfeed.load(), 0.12);
+
+    // The old system endpoint disappears while the system selects a replacement.
+    let before_loss = app.engine.position();
+    app.follow_system_output(Some(dac.into()), false);
+    wait_for(&mut app, "system output loss", 4, |a| {
+        a.status.state == PlayState::Paused
+            && a.current_message() == Some(a.t("output_disconnected"))
+            && Session::load(&a.paths.session_file()).position_secs >= before_loss
+    });
+    let saved = Session::load(&app.paths.session_file());
+    assert_eq!(saved.queue, [track]);
+    assert_eq!(saved.current, Some(0));
+    assert!(saved.position_secs >= before_loss);
+    assert!((app.engine.position() - saved.position_secs).abs() < 0.04);
+    assert_eq!(app.shared.volume.load(), 0.44);
+    assert_eq!(app.shared.eq.gains()[5], -3.0);
+    assert_eq!(app.shared.crossfeed.load(), 0.32);
+
+    // Selecting the same endpoint explicitly reuses its profile, and loss still pauses it.
+    app.devices = vec![DeviceEntry {
+        id: dac.into(),
+        name: "USB DAC".into(),
+    }];
+    app.select_device(1);
+    assert_eq!(app.shared.volume.load(), 0.44);
+    app.toggle_pause();
+    wait_for(&mut app, "resumed DAC", 4, |a| {
+        a.status.state == PlayState::Playing && a.engine.position() >= saved.position_secs + 0.08
+    });
+    app.shared.device_error.store(true, Ordering::Release);
+    wait_for(&mut app, "explicit DAC disconnected", 4, |a| {
+        a.status.state == PlayState::Paused
+            && a.status.output.is_none()
+            && Session::load(&a.paths.session_file()).position_secs >= saved.position_secs + 0.08
+    });
+    let disconnected = Session::load(&app.paths.session_file());
+    assert!(disconnected.position_secs >= saved.position_secs + 0.08);
+    assert_eq!(app.engine.position(), disconnected.position_secs);
+
+    key(&mut app, KeyCode::Esc);
+    let frame = render(&mut app, 108, 25);
+    let (x, y) = position(&frame, "Output:");
+    assert!(click(&mut app, x, y));
+    app.devices = vec![DeviceEntry {
+        id: headphones.into(),
+        name: "Headphones".into(),
+    }];
+    let frame = render(&mut app, 108, 25);
+    let (x, y) = position(&frame, "Headphones");
+    assert!(click(&mut app, x, y));
+    wait_for(&mut app, "headphone output prepared", 4, |a| {
+        a.status.state == PlayState::Paused && a.status.output.as_ref().is_some_and(|o| o.sample_rate == 48_000)
+    });
+    assert!((app.engine.position() - disconnected.position_secs).abs() < 0.04);
+    assert_eq!(app.shared.volume.load(), 0.08);
+    assert_eq!(app.shared.eq.gains()[5], 2.0);
+    assert_eq!(app.shared.crossfeed.load(), 0.12);
+    key(&mut app, KeyCode::Char(' '));
+    wait_for(&mut app, "headphones resumed from saved position", 4, |a| {
+        a.status.state == PlayState::Playing && a.engine.position() >= disconnected.position_secs + 0.08
+    });
 }
 
 #[test]

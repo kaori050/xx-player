@@ -22,7 +22,8 @@ use crate::cover::{CoverCommand, CoverJob, CoverResult, CoverService};
 use crate::i18n::{Lang, tr};
 use crate::library::scan::{ScanEvent, ScanJob, Scanner, TrackIndex};
 use crate::library::{Library, Playlist, Root, Track, import, m3u};
-use crate::session::{Repeat, Session};
+use crate::search::local;
+use crate::session::{Playback, Repeat, Store};
 use crate::ui::art::Art;
 use crate::ui::input::TextInput;
 use crate::visual::Analyzer;
@@ -133,6 +134,8 @@ pub struct Search {
     pub input: TextInput,
     pub hits: Vec<SearchHit>,
     pub sel: usize,
+    pub pending: Option<u64>,
+    pub submit: Option<bool>,
 }
 
 pub struct BrowseState {
@@ -152,10 +155,10 @@ pub struct App {
     pub paths: Paths,
     pub settings: Settings,
     pub lib: Library,
-    pub tracks: Vec<Track>,
+    pub tracks: Arc<[Track]>,
     pub by_path: HashMap<PathBuf, usize>,
     counts: (usize, usize, usize),
-    pub playlists: Vec<Playlist>,
+    pub playlists: Arc<[Playlist]>,
     pub roots: Vec<Root>,
 
     pub queue: Vec<PathBuf>,
@@ -215,6 +218,8 @@ pub struct App {
     pub levels: Vec<Level>,
     pub narrow_tab: NarrowTab,
     pub search: Option<Search>,
+    search_index: local::Index,
+    search_worker: local::Worker,
     pub prompt: Option<Prompt>,
     pub picker: Option<Picker>,
     pub browse: Option<BrowseState>,
@@ -225,6 +230,9 @@ pub struct App {
     pub eq_field: usize,
     pub devices: Vec<DeviceEntry>,
     pub device_sel: usize,
+    pub output_picker: bool,
+    system_output: Option<String>,
+    last_output_check: Instant,
 
     pub messages: VecDeque<(Instant, String)>,
     pub log: VecDeque<String>,
@@ -243,19 +251,29 @@ pub struct App {
     pub meter_r: f32,
     pub truecolor: bool,
     last_session_save: Instant,
+    session_store: Store,
+    queue_dirty: bool,
     pub session_dirty: bool,
     last_position: f64,
-    items_cache: Option<(u64, Nav, Arc<[Item]>)>,
-    pub generation: u64,
+    items_cache: Option<(Nav, Arc<[Item]>)>,
 }
 
 impl App {
     pub fn new(paths: Paths, start_mini: bool, start_demo: bool) -> Result<Self> {
         paths.ensure()?;
-        let (settings, settings_err) = Settings::load(&paths.settings_file());
+        let (mut settings, settings_err) = Settings::load(&paths.settings_file());
+        let system_output = if settings.device.is_none() {
+            output::default_output_id()
+        } else {
+            None
+        };
+        let endpoint = settings.device.clone().or_else(|| system_output.clone());
+        if let Some(id) = &endpoint {
+            settings.activate_output_profile(id, settings.device.is_none());
+        }
         let lib = Library::open(&paths.library_db())?;
         let shared = Arc::new(Shared::default());
-        let engine = EngineHandle::spawn(shared.clone(), settings.device.clone());
+        let engine = EngineHandle::spawn(shared.clone(), endpoint.or_else(|| Some(output::NONE_ID.into())));
         if settings.prefer_exclusive() {
             engine.send(Command::SetExclusive(true));
         }
@@ -272,7 +290,7 @@ impl App {
         let scanner = Scanner::spawn(paths.library_db(), background_index);
         let (fs_tx, fs_rx) = mpsc::channel();
         let watcher = notify::recommended_watcher(fs_tx).ok();
-        let session = Session::load(&paths.session_file());
+        let (session, session_store, queue_dirty) = Store::open(paths.session_file());
         let data_dir = paths.data_dir.clone();
         let cache_limit = settings.covers.cache_limit_mb as u64 * 1024 * 1024;
         let (keymap, key_warnings) = crate::ui::hotkeys::Keymap::from_settings(&settings.hotkeys);
@@ -287,13 +305,13 @@ impl App {
             settings,
             favorites: lib.favorites()?,
             recent: lib.recent()?,
-            playlists: lib.playlists()?,
+            playlists: lib.playlists()?.into(),
             lyrics: Default::default(),
             lyrics_for: None,
             sleep_until: None,
             sleep_remaining: None,
             lib,
-            tracks: Vec::new(),
+            tracks: Arc::default(),
             by_path: HashMap::new(),
             counts: (0, 0, 0),
             roots,
@@ -342,6 +360,8 @@ impl App {
             levels: vec![Level { nav: Nav::Home, sel: 0 }],
             narrow_tab: NarrowTab::Library,
             search: None,
+            search_index: Default::default(),
+            search_worker: local::Worker::spawn(),
             prompt: None,
             picker: None,
             browse: None,
@@ -352,6 +372,9 @@ impl App {
             eq_field: 0,
             devices: Vec::new(),
             device_sel: 0,
+            output_picker: false,
+            system_output,
+            last_output_check: Instant::now(),
             messages: VecDeque::new(),
             log: VecDeque::new(),
             quit: false,
@@ -368,10 +391,11 @@ impl App {
             meter_r: 0.0,
             truecolor: crate::ui::theme::detect_truecolor(),
             last_session_save: Instant::now(),
+            session_store,
+            queue_dirty,
             session_dirty: false,
             last_position: 0.0,
             items_cache: None,
-            generation: 1,
         };
         if let Some(e) = settings_err {
             app.notify(format!("{}: {e}", app.t("settings_error")));
@@ -458,6 +482,7 @@ impl App {
             return;
         }
         self.tracks = index.tracks;
+        self.search_index = index.search;
         self.mouse.cancel();
         self.by_path = index.by_path;
         self.counts = index.counts;
@@ -472,7 +497,7 @@ impl App {
     fn refresh_playlists(&mut self) {
         match self.lib.playlists() {
             Ok(playlists) => {
-                self.playlists = playlists;
+                self.playlists = playlists.into();
                 self.bump();
             }
             Err(e) => self.notify(e.to_string()),
@@ -480,8 +505,13 @@ impl App {
     }
 
     pub fn bump(&mut self) {
-        self.generation += 1;
         self.items_cache = None;
+    }
+
+    fn invalidate_items(&mut self, matches: impl FnOnce(&Nav) -> bool) {
+        if self.items_cache.as_ref().is_some_and(|(nav, _)| matches(nav)) {
+            self.items_cache = None;
+        }
     }
 
     pub fn track(&self, p: &Path) -> Option<&Track> {
@@ -645,14 +675,13 @@ impl App {
 
     pub fn items(&mut self) -> Arc<[Item]> {
         let nav = self.level().nav.clone();
-        if let Some((g, n, items)) = &self.items_cache
-            && *g == self.generation
+        if let Some((n, items)) = &self.items_cache
             && *n == nav
         {
             return items.clone();
         }
         let items: Arc<[Item]> = self.build_items(&nav).into();
-        self.items_cache = Some((self.generation, nav, items.clone()));
+        self.items_cache = Some((nav, items.clone()));
         items
     }
 
@@ -864,19 +893,12 @@ impl App {
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    let mark = if Some(i) == self.current { "▶ " } else { "  " };
                     let (label, detail) = match self.track(p) {
-                        Some(t) => (
-                            format!("{mark}{} — {}", t.title, self.artist_of(t)),
-                            fmt_time(t.duration),
-                        ),
+                        Some(t) => (format!("{} — {}", t.title, self.artist_of(t)), fmt_time(t.duration)),
                         None => (
-                            format!(
-                                "{mark}{}",
-                                p.file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default()
-                            ),
+                            p.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
                             String::new(),
                         ),
                     };
@@ -965,10 +987,7 @@ impl App {
                     })
                     .collect();
                 let idx = list.iter().position(|x| *x == p).unwrap_or(0);
-                self.queue = if list.is_empty() { vec![p] } else { list };
-                self.history.clear();
-                self.play_index(idx);
-                self.bump();
+                self.play_queue(if list.is_empty() { vec![p] } else { list }, idx);
             }
             ItemKind::QueueEntry(i) => self.play_index(i),
             ItemKind::NewPlaylist => self.open_prompt(PromptKind::NewPlaylist { add: vec![] }, ""),
@@ -989,97 +1008,79 @@ impl App {
             input: TextInput::default(),
             hits: Vec::new(),
             sel: 0,
+            pending: None,
+            submit: None,
         });
+    }
+
+    pub fn close_search(&mut self) {
+        self.search = None;
+        self.search_worker.cancel();
     }
 
     pub fn update_search(&mut self) {
         let Some(s) = &self.search else { return };
-        let q = s.input.text.trim().to_lowercase();
-        let mut hits = Vec::new();
-        if !q.is_empty() {
-            let mut artists: Vec<String> = Vec::new();
-            let mut albums: Vec<(String, String)> = Vec::new();
-            const ARTIST_LIMIT: usize = 20;
-            const ALBUM_LIMIT: usize = 30;
-            for t in self.filtered() {
-                if artists.len() == ARTIST_LIMIT && albums.len() == ALBUM_LIMIT {
-                    break;
-                }
-                let a = self.artist_of(t);
-                if artists.len() < ARTIST_LIMIT && a.to_lowercase().contains(&q) && !artists.contains(&a) {
-                    artists.push(a.clone());
-                }
-                if albums.len() == ALBUM_LIMIT {
-                    continue;
-                }
-                let al = self.album_of(t);
-                if al.to_lowercase().contains(&q) && !albums.iter().any(|(x, y)| *x == a && *y == al) {
-                    albums.push((a, al));
-                }
-            }
-            for a in artists {
-                hits.push(SearchHit {
-                    label: a.clone(),
-                    kind_label: "artist",
-                    kind: ItemKind::Open(Nav::Albums { artist: Some(a) }),
-                });
-            }
-            for (a, al) in albums {
-                hits.push(SearchHit {
-                    label: format!("{al} — {a}"),
-                    kind_label: "album",
-                    kind: ItemKind::Open(Nav::AlbumTracks { artist: a, album: al }),
-                });
-            }
-            for p in &self.playlists {
-                if p.name.to_lowercase().contains(&q) {
-                    hits.push(SearchHit {
-                        label: p.name.clone(),
-                        kind_label: "playlist",
-                        kind: ItemKind::Open(Nav::PlaylistTracks {
-                            id: p.id,
-                            name: p.name.clone(),
-                        }),
-                    });
-                }
-            }
-            for t in self.filtered() {
-                if hits.len() > 300 {
-                    break;
-                }
-                let file = t
-                    .path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                if t.title.to_lowercase().contains(&q) || file.contains(&q) {
-                    hits.push(SearchHit {
-                        label: format!("{} — {}", t.title, self.artist_of(t)),
-                        kind_label: "track",
-                        kind: ItemKind::Track(t.path.clone()),
-                    });
-                }
-            }
-        }
-        if let Some(s) = &mut self.search {
-            s.hits = hits;
-            s.sel = s.sel.min(s.hits.len().saturating_sub(1));
+        let text = s.input.text.trim().to_lowercase();
+        let pending = if text.is_empty() {
+            self.search_worker.cancel();
+            None
+        } else {
+            self.search_worker.submit(local::Query {
+                text,
+                tracks: self.tracks.clone(),
+                index: self.search_index.clone(),
+                playlists: self.playlists.clone(),
+                filter: self.settings.filter,
+                unknown_artist: self.t("unknown_artist"),
+                unknown_album: self.t("unknown_album"),
+            })
+        };
+        let s = self.search.as_mut().unwrap();
+        s.pending = pending;
+        s.hits.clear();
+        if pending.is_none() {
+            s.sel = 0;
         }
     }
 
+    fn tick_search(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((id, hits)) = self.search_worker.results.try_recv() {
+            if let Some(s) = self.search.as_mut().filter(|s| s.pending == Some(id)) {
+                s.pending = None;
+                s.hits = hits;
+                s.sel = s.sel.min(s.hits.len().saturating_sub(1));
+                changed = true;
+                if let Some(add_only) = s.submit.take() {
+                    self.activate_search_hit(add_only);
+                }
+            }
+        }
+        changed
+    }
+
     pub fn activate_search_hit(&mut self, add_only: bool) {
-        let Some(s) = self.search.take() else { return };
-        let Some(hit) = s.hits.get(s.sel).cloned() else { return };
+        let Some(s) = self.search.as_mut() else { return };
+        if s.pending.is_some() {
+            s.submit = Some(add_only);
+            return;
+        }
+        let hit = s.hits.get(s.sel).cloned();
+        if add_only {
+            if let Some(SearchHit {
+                kind: ItemKind::Track(path),
+                ..
+            }) = hit
+            {
+                self.enqueue(vec![path]);
+            }
+            return;
+        }
+        self.close_search();
+        let Some(hit) = hit else { return };
         match hit.kind {
             ItemKind::Track(p) => {
-                if add_only {
-                    self.enqueue(vec![p]);
-                } else {
-                    self.queue = vec![p];
-                    self.history.clear();
-                    self.play_index(0);
-                    self.bump();
-                }
+                self.play_queue(vec![p], 0);
             }
             ItemKind::Open(nav) => {
                 self.screen = Screen::Main;
@@ -1092,6 +1093,31 @@ impl App {
 
     // ------------------------------------------------------------------ очередь и транспорт
 
+    fn queue_changed(&mut self) {
+        self.queue_dirty = true;
+        self.session_dirty = true;
+        self.invalidate_items(|nav| matches!(nav, Nav::Home | Nav::Queue));
+    }
+
+    pub fn play_queue(&mut self, queue: Vec<PathBuf>, index: usize) {
+        if self.queue != queue {
+            self.queue = queue;
+            self.queue_changed();
+        }
+        self.current = None;
+        self.history.clear();
+        self.play_index(index);
+    }
+
+    pub fn clear_queue(&mut self) {
+        self.queue.clear();
+        self.current = None;
+        self.history.clear();
+        self.queue_changed();
+        self.plan_next();
+        self.engine.send(Command::Stop);
+    }
+
     pub fn enqueue(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -1099,8 +1125,7 @@ impl App {
         let n = paths.len();
         self.queue.extend(paths);
         self.plan_next();
-        self.session_dirty = true;
-        self.bump();
+        self.queue_changed();
         self.notify(format!("{}: {n}", self.t("added_to_queue")));
     }
 
@@ -1119,8 +1144,7 @@ impl App {
             paused: false,
         });
         self.plan_next();
-        self.bump();
-        self.save_session();
+        self.save_session_at(0.0);
     }
 
     fn next_index(&mut self, auto: bool) -> Option<usize> {
@@ -1216,7 +1240,6 @@ impl App {
         self.status = self.engine.status();
         self.update_gain_for(Some(&path));
         self.plan_next();
-        self.bump();
         self.save_session();
     }
 
@@ -1234,12 +1257,43 @@ impl App {
         }
     }
 
+    pub fn move_queue_entry(&mut self, from: usize, to: usize) {
+        if from == to || from.max(to) >= self.queue.len() {
+            return;
+        }
+        if from < to {
+            self.queue[from..=to].rotate_left(1);
+        } else {
+            self.queue[to..=from].rotate_right(1);
+        }
+        // Remap occurrences by index so duplicate paths keep their identity.
+        let remap = |index: usize| match index {
+            i if i == from => to,
+            i if from < i && i <= to => i - 1,
+            i if to <= i && i < from => i + 1,
+            i => i,
+        };
+        self.current = self.current.map(remap);
+        for index in &mut self.history {
+            *index = remap(*index);
+        }
+        if self.shuffle {
+            self.planned_next = self.planned_next.map(remap);
+            self.send_plan();
+        } else {
+            self.plan_next();
+        }
+        if let Some(level) = self.levels.last_mut().filter(|level| level.nav == Nav::Queue) {
+            level.sel = to;
+        }
+        self.queue_changed();
+    }
+
     pub fn remove_queue_entry(&mut self, i: usize) {
         if i >= self.queue.len() {
             return;
         }
         self.queue.remove(i);
-        self.session_dirty = true;
         self.history.retain(|h| *h != i);
         for h in &mut self.history {
             if *h > i {
@@ -1255,7 +1309,7 @@ impl App {
             _ => {}
         }
         self.plan_next();
-        self.bump();
+        self.queue_changed();
     }
 
     pub fn toggle_favorite(&mut self) {
@@ -1282,7 +1336,7 @@ impl App {
         } else {
             self.favorites.remove(&path);
         }
-        self.bump();
+        self.invalidate_items(|nav| matches!(nav, Nav::Home | Nav::Favorites));
         if self.level().nav == Nav::Favorites {
             self.move_sel(0);
         }
@@ -1297,7 +1351,10 @@ impl App {
     }
 
     fn refresh_lyrics(&mut self) {
-        if self.screen != Screen::Lyrics || self.lyrics_for == self.status.path {
+        let shown = self.screen == Screen::Lyrics
+            || (self.screen == Screen::Main
+                && self.settings.appearance.layout == crate::config::LayoutStyle::LyricsFocus);
+        if !shown || self.lyrics_for == self.status.path {
             return;
         }
         self.lyrics_for.clone_from(&self.status.path);
@@ -1319,12 +1376,16 @@ impl App {
         }
     }
 
-    pub fn change_volume(&mut self, d: f32) {
+    pub fn change_volume(&mut self, points: i32) {
+        self.set_volume(self.settings.volume + points as f32 / 100.0);
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
         if self.volume_locked() {
             self.notify(self.t("bit_perfect_volume"));
             return;
         }
-        self.settings.volume = ((self.settings.volume + d) * 100.0).round().clamp(0.0, 100.0) / 100.0;
+        self.settings.volume = (volume * 100.0).round().clamp(0.0, 100.0) / 100.0;
         self.shared.volume.store(self.settings.volume);
         if self.settings.output_mode == OutputMode::Direct {
             self.notify(self.t("direct_volume_note"));
@@ -1548,14 +1609,99 @@ impl App {
         };
     }
 
+    pub fn open_output_picker(&mut self) {
+        self.refresh_devices();
+        self.output_picker = true;
+        self.needs_clear = true;
+    }
+
+    pub fn close_output_picker(&mut self) {
+        self.output_picker = false;
+        self.needs_clear = true;
+        self.mouse.clear();
+    }
+
+    pub fn choose_output(&mut self, idx: usize) {
+        if idx > 0
+            && !self
+                .devices
+                .get(idx - 1)
+                .is_some_and(|device| output::output_is_available(&device.id))
+        {
+            self.refresh_devices();
+            return;
+        }
+        self.select_device(idx);
+        self.close_output_picker();
+    }
+
     pub fn select_device(&mut self, idx: usize) {
         let dev = if idx == 0 {
             None
         } else {
-            self.devices.get(idx - 1).map(|d| d.id.clone())
+            let Some(device) = self.devices.get(idx - 1) else {
+                return;
+            };
+            Some(device.id.clone())
         };
-        self.settings.device = dev.clone();
-        self.engine.send(Command::SetDevice(dev));
+        if dev.is_none() {
+            self.system_output = output::default_output_id();
+            self.last_output_check = Instant::now();
+        }
+        let endpoint = dev.as_ref().or(self.system_output.as_ref());
+        if let Some(id) = endpoint {
+            self.settings.activate_output_profile(id, dev.is_none());
+        }
+        self.settings.device = dev;
+        self.device_sel = idx;
+        self.apply_selected_output(false);
+        self.save_settings();
+    }
+
+    fn apply_selected_output(&mut self, pause_on_loss: bool) {
+        let device = self.settings.device.clone().or_else(|| self.system_output.clone());
+        let pause_on_loss = pause_on_loss || device.is_none();
+        let revision = self
+            .shared
+            .output_revision
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.apply_audio_settings();
+        self.engine.send(Command::SetDevice {
+            device: device.or_else(|| Some(output::NONE_ID.into())),
+            revision,
+            pause_on_loss,
+        });
+    }
+
+    fn poll_system_output(&mut self) -> bool {
+        if self.settings.device.is_some() || self.last_output_check.elapsed() < Duration::from_millis(750) {
+            return false;
+        }
+        self.last_output_check = Instant::now();
+        if output::backend_for(None) != output::Backend::Cpal {
+            return false;
+        }
+        let endpoint = output::default_output_id();
+        if endpoint == self.system_output {
+            return false;
+        }
+        let previous_available = self.system_output.as_deref().is_none_or(output::output_is_available);
+        self.follow_system_output(endpoint, previous_available);
+        true
+    }
+
+    pub(crate) fn follow_system_output(&mut self, endpoint: Option<String>, previous_available: bool) {
+        if self.settings.device.is_some() || endpoint == self.system_output {
+            return;
+        }
+        let pause_on_loss = !previous_available;
+        if let Some(id) = &endpoint {
+            self.settings.activate_output_profile(id, true);
+        }
+        self.system_output = endpoint;
+        self.last_output_check = Instant::now();
+        self.apply_selected_output(pause_on_loss);
         self.save_settings();
     }
 
@@ -1775,29 +1921,37 @@ impl App {
         }
     }
 
-    pub fn session(&self) -> Session {
-        Session {
-            queue: self.queue.clone(),
-            current: self.current,
-            position_secs: if self.status.state == PlayState::Stopped {
-                0.0
-            } else {
-                self.engine.position()
-            },
-            shuffle: self.shuffle,
-            repeat: self.repeat,
-        }
+    pub fn save_session(&mut self) {
+        let current = self.current.and_then(|index| self.queue.get(index));
+        let position = if self.status.state != PlayState::Stopped && self.status.path.as_ref() == current {
+            self.engine.position()
+        } else {
+            0.0
+        };
+        self.save_session_at(position);
     }
 
-    pub fn save_session(&mut self) {
+    fn save_session_at(&mut self, position_secs: f64) {
         self.last_session_save = Instant::now();
-        self.session_dirty = self.session().save(&self.paths.session_file()).is_err();
+        let queue = self.queue_dirty.then(|| self.queue.clone());
+        let saved = self.session_store.save(
+            queue,
+            Playback {
+                current: self.current,
+                position_secs,
+                shuffle: self.shuffle,
+                repeat: self.repeat,
+            },
+        );
+        self.queue_dirty &= !saved;
+        self.session_dirty = !saved;
     }
 
     pub fn shutdown(&mut self) {
         self.engine.send(Command::Pause);
         self.finish_import();
         self.save_session();
+        self.session_store.finish();
         self.save_settings();
     }
 
@@ -1829,6 +1983,7 @@ impl App {
             changed = true;
         }
 
+        let mut output_lost = false;
         while let Ok(ev) = self.engine.events.try_recv() {
             changed = true;
             match ev {
@@ -1856,8 +2011,21 @@ impl App {
                     self.update_gain_for(p.as_deref());
                 }
                 EngineEvent::PlaybackBuffer(buffer) => self.diagnostics.buffer = buffer,
+                EngineEvent::OutputLost { path, position } => {
+                    output_lost = true;
+                    if self.current.and_then(|index| self.queue.get(index)) == Some(&path) {
+                        self.save_session_at(position);
+                        self.notify(self.t("output_disconnected"));
+                    }
+                }
+                #[cfg(windows)]
                 EngineEvent::Notice(m) => self.notify(m),
             }
+        }
+        let output_changed = self.poll_system_output();
+        changed |= output_changed;
+        if self.output_picker && (output_changed || output_lost) {
+            self.refresh_devices();
         }
 
         self.refresh_lyrics();
@@ -1872,7 +2040,7 @@ impl App {
             if let Err(e) = self.lib.record_play(&path) {
                 self.notify(e.to_string());
             }
-            self.bump();
+            self.invalidate_items(|nav| matches!(nav, Nav::Home | Nav::Recent));
             changed = true;
         }
         if let Some(until) = self.sleep_until {
@@ -2000,9 +2168,14 @@ impl App {
         }
 
         changed |= self.tick_covers();
+        changed |= self.tick_search();
         changed |= self.tick_flac();
         changed |= self.art.poll_vinyl();
 
+        while let Ok(error) = self.session_store.errors.try_recv() {
+            self.session_dirty = true;
+            self.log_message(format!("session: {error}"));
+        }
         if self.session_dirty && self.last_session_save.elapsed() > Duration::from_secs(15) {
             self.save_session();
         }
@@ -2079,13 +2252,7 @@ impl App {
     // ------------------------------------------------------------------ оформление, клавиши, сброс
 
     pub fn cycle_layout(&mut self) {
-        use crate::config::LayoutStyle::*;
-        self.settings.appearance.layout = match self.settings.appearance.layout {
-            Vinyl => Hifi,
-            Hifi => Minimal,
-            Minimal => Cassette,
-            Cassette => Vinyl,
-        };
+        self.settings.appearance.layout = self.settings.appearance.layout.next();
         self.needs_clear = true;
         self.save_settings();
     }
@@ -2109,13 +2276,16 @@ impl App {
             self.engine.send(Command::SetDop(false));
         }
         let lang = self.settings.language;
-        self.settings = crate::config::Settings {
-            language: lang,
-            ..Default::default()
-        };
+        self.settings = Settings::default();
+        self.settings.language = lang;
+        self.device_sel = 0;
+        self.system_output = output::default_output_id();
+        if let Some(id) = &self.system_output {
+            self.settings.activate_output_profile(id, true);
+        }
+        self.last_output_check = Instant::now();
         self.keymap = crate::ui::hotkeys::Keymap::from_settings(&self.settings.hotkeys).0;
-        self.apply_audio_settings();
-        self.eq_changed();
+        self.apply_selected_output(false);
         self.watch_roots();
         self.needs_clear = true;
         self.save_settings();
@@ -2219,8 +2389,9 @@ impl App {
                 }
             }
             import::Outcome::Playlist { name, count, missing } => {
-                self.playlists = self.lib.playlists()?;
+                self.playlists = self.lib.playlists()?.into();
                 self.bump();
+                self.update_search();
                 let message = format!(
                     "{}: {name} ({count}, {} {})",
                     self.t("imported"),

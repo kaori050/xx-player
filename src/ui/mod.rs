@@ -11,6 +11,8 @@ pub mod hotkeys;
 pub mod input;
 pub mod keys;
 pub mod mouse;
+#[cfg(windows)]
+mod system_media;
 #[cfg(test)]
 mod tests;
 pub mod theme;
@@ -50,6 +52,7 @@ fn poll_interval(app: &App, animated: bool, input: bool) -> Duration {
     } else if input
         || app.scanning()
         || app.import_progress.is_some()
+        || app.search.as_ref().is_some_and(|search| search.pending.is_some())
         || app.status.state == PlayState::Playing
         || app
             .flac
@@ -101,11 +104,19 @@ pub fn run(app: &mut App) -> Result<()> {
     let mut last_screen = app.screen.clone();
     let mut input = true;
     let mut was_animated = false;
+    #[cfg(windows)]
+    let mut media = system_media::MediaControls::new()
+        .map_err(|error| {
+            app.log.push_back(format!("Windows media controls: {error}"));
+        })
+        .ok();
     let result = (|| -> Result<()> {
         let _capture = MouseCapture::start().ok();
         while !app.quit {
             let frame_start = std::time::Instant::now();
             let changed = app.tick();
+            #[cfg(windows)]
+            let changed = system_media::tick(&mut media, app) || changed;
             let animated = animating(app);
             // Смена экрана/оформления: убрать графику (Sixel/Kitty/iTerm2 остаются в ячейках).
             if app.screen != last_screen || app.needs_clear {
@@ -153,6 +164,8 @@ pub fn run(app: &mut App) -> Result<()> {
         }
         Ok(())
     })();
+    #[cfg(windows)]
+    drop(media);
     ratatui::restore();
     app.shutdown();
     result

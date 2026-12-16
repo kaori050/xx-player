@@ -10,11 +10,12 @@ use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CLine, Points};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Tabs, Widget, Wrap,
+    Block, BorderType, Borders, Clear, Gauge, HighlightSpacing, List, ListItem, ListState, Paragraph, Tabs, Widget,
+    Wrap,
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, NarrowTab, Screen, fmt_time};
+use crate::app::{App, NarrowTab, Nav, Screen, fmt_time};
 use crate::audio::PlayState;
 use crate::audio::eq::{self, BAND_COUNT, BAND_HZ, GAIN_MAX_DB};
 use crate::config::{
@@ -26,7 +27,7 @@ use crate::ui::art::{self, Backend};
 use crate::ui::keys::{
     ADD_ROOT_OPTIONS, MORE_ITEMS, MoreItem, Provider, Row, SettingItem, settings_items, settings_rows,
 };
-use crate::ui::mouse::{Panel, Target};
+use crate::ui::mouse::{Panel, Target, VOLUME_POSITIONS};
 use crate::ui::theme::{self, Theme, th};
 use crate::visual;
 
@@ -101,6 +102,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Screen::Visualizer => super::visualizer::draw(f, app, area),
         Screen::Main => draw_main(f, app, area),
         Screen::Lyrics => draw_lyrics(f, app, area),
+    }
+    if app.mouse.volume_picker {
+        draw_volume_picker(f, app, area);
+    }
+    if app.output_picker {
+        app.mouse.clear();
+        draw_output_picker(f, app, area);
     }
     if app.search.is_some() {
         app.mouse.clear();
@@ -193,9 +201,15 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
         filter_label(app)
     );
     let items = app.items();
+    let panel = if app.level().nav == Nav::Queue {
+        Panel::Queue
+    } else {
+        Panel::Library
+    };
+    let destination = (panel == Panel::Queue).then(|| app.mouse.queue_destination()).flatten();
     let sel = app.level().sel.min(items.len().saturating_sub(1));
     let rows = area.height.saturating_sub(2) as usize;
-    let first = app.mouse.first(Panel::Library, sel, items.len(), rows);
+    let first = app.mouse.first(panel, sel, items.len(), rows);
     let inner_w = area.width.saturating_sub(4) as usize;
     let list_items: Vec<ListItem> = if items.is_empty() {
         let msg = if app.tracks.is_empty() && app.roots.is_empty() {
@@ -215,7 +229,11 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
         items[first..]
             .iter()
             .take(rows)
-            .map(|it| {
+            .enumerate()
+            .map(|(row, it)| {
+                let marker = destination
+                    .filter(|(index, _)| *index == first + row)
+                    .map(|(_, marker)| marker);
                 let dw = it.detail.width();
                 let lw = inner_w.saturating_sub(dw + 2);
                 let path = match &it.kind {
@@ -223,8 +241,21 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
                     crate::app::ItemKind::QueueEntry(i) => app.queue.get(*i),
                     _ => None,
                 };
-                let label = if path.is_some_and(|p| app.favorites.contains(p)) {
-                    truncate(&format!("★ {}", it.label), lw)
+                let favorite = if path.is_some_and(|p| app.favorites.contains(p)) {
+                    "★ "
+                } else {
+                    ""
+                };
+                let queue_marker = match it.kind {
+                    crate::app::ItemKind::QueueEntry(i) if app.current == Some(i) => "▶ ",
+                    crate::app::ItemKind::QueueEntry(_) => "  ",
+                    _ => "",
+                };
+                let label = if marker.is_some() || !favorite.is_empty() || !queue_marker.is_empty() {
+                    truncate(
+                        &format!("{}{favorite}{queue_marker}{}", marker.unwrap_or_default(), it.label),
+                        lw,
+                    )
                 } else {
                     truncate(&it.label, lw)
                 };
@@ -238,11 +269,12 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     Style::default()
                 };
-                ListItem::new(Line::from(vec![
+                let item = ListItem::new(Line::from(vec![
                     Span::styled(label, style),
                     Span::raw(" ".repeat(pad)),
                     Span::styled(it.detail.clone(), Style::default().fg(th().dim)),
-                ]))
+                ]));
+                if marker.is_some() { item.style(th().sel()) } else { item }
             })
             .collect()
     };
@@ -268,8 +300,7 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
         .highlight_style(th().sel())
         .highlight_symbol("› ");
     f.render_stateful_widget(list, area, &mut state);
-    app.mouse
-        .rows(Panel::Library, inside(area), first + state.offset(), items.len());
+    app.mouse.rows(panel, inside(area), first + state.offset(), items.len());
     if app.levels.len() > 1 {
         app.mouse.add(Rect::new(area.x, area.y, area.width, 1), Target::Back);
     }
@@ -352,7 +383,11 @@ fn track_lines(app: &App, t: &crate::library::Track, playing: bool) -> Vec<Line<
 }
 
 fn backend(app: &App) -> Backend {
-    art::choose_backend(app.settings.appearance.images, app.art.detected())
+    let backend = art::choose_backend(app.settings.appearance.images, app.art.detected());
+    if app.output_picker && matches!(backend, Backend::Graphics(_)) {
+        return Backend::Halfblocks;
+    }
+    backend
 }
 
 /// Returns whether this panel displayed the current track title.
@@ -362,6 +397,7 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect) -> bool {
         LayoutStyle::Hifi => draw_info_hifi(f, app, area),
         LayoutStyle::Minimal => draw_info_minimal(f, app, area),
         LayoutStyle::Cassette => super::visualizer::cassette(f, app, area),
+        LayoutStyle::LyricsFocus => draw_lyrics_focus(f, app, area),
     }
 }
 
@@ -817,6 +853,44 @@ fn place_controls(
     }
 }
 
+fn volume_picker_area(area: Rect) -> Option<Rect> {
+    let width = area.width.saturating_sub(2).min(VOLUME_POSITIONS);
+    if width == 0 {
+        return None;
+    }
+    let height = VOLUME_POSITIONS.div_ceil(width) + 2;
+    (height <= area.height).then(|| centered(area, width + 2, height))
+}
+
+fn draw_volume_picker(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some(area) = volume_picker_area(area).filter(|_| super::mouse::volume_enabled(app)) else {
+        app.mouse.volume_picker = false;
+        app.mouse.cancel();
+        return;
+    };
+    app.mouse.clear();
+    let t = th();
+    let volume = super::mouse::volume_thumb(app.settings.volume, VOLUME_POSITIONS);
+    let panel = block(&format!("{} · {volume}%", app.t("set_volume")))
+        .title_bottom(Line::from(" Esc ").right_aligned())
+        .style(t.base());
+    let track = panel.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(panel, area);
+    app.mouse.volume_scroll = area;
+    app.mouse.add(track, Target::Volume);
+    for point in 0..VOLUME_POSITIONS {
+        let x = track.x + point % track.width;
+        let y = track.y + point / track.width;
+        let cell = &mut f.buffer_mut()[(x, y)];
+        match point.cmp(&volume) {
+            std::cmp::Ordering::Less => cell.set_symbol("━").set_fg(t.accent),
+            std::cmp::Ordering::Equal => cell.set_symbol("●").set_fg(t.fg),
+            std::cmp::Ordering::Greater => cell.set_symbol("─").set_fg(t.dim),
+        };
+    }
+}
+
 fn draw_controls(f: &mut Frame, app: &mut App, row: Rect, title: Option<&str>) {
     if row.is_empty() {
         return;
@@ -854,11 +928,17 @@ fn draw_controls(f: &mut Frame, app: &mut App, row: Rect, title: Option<&str>) {
     } else {
         0
     };
+    let volume_labels = label.width() + minus.width() + plus.width() + percent_width;
     let slider = match available {
         60.. => 21,
         42.. => 11,
         33.. if title.is_none() => 11,
         _ => 0,
+    };
+    let volume_label = if volume_picker_area(f.area()).is_some() {
+        Target::VolumePicker
+    } else {
+        Target::VolumeLabel
     };
     let mode = if app.dop_active() {
         "DoP"
@@ -871,26 +951,21 @@ fn draw_controls(f: &mut Frame, app: &mut App, row: Rect, title: Option<&str>) {
     } else {
         "DSP"
     };
-    let vol_width = if volume {
-        label.width() + minus.width() + slider + plus.width() + percent_width
-    } else {
-        mode.width()
-    }
-    .min(available) as u16;
+    let vol_width = if volume { volume_labels + slider } else { mode.width() }.min(available) as u16;
 
     let draw_volume = |f: &mut Frame, app: &mut App, mut area: Rect| {
         if !volume {
             control(f, &mut area, mode, accent);
             return;
         }
-        app.mouse
-            .add(control(f, &mut area, &label, accent), Target::VolumeLabel);
+        app.mouse.volume_scroll = area;
+        app.mouse.add(control(f, &mut area, &label, accent), volume_label);
         app.mouse
             .add(control(f, &mut area, minus, button_style), Target::VolumeStep(-1));
         if slider > 0 {
-            let index = (app.settings.volume.clamp(0.0, 1.0) * (slider - 1) as f32).round() as usize;
+            let index = usize::from(super::mouse::volume_thumb(app.settings.volume, slider as u16));
             let mut track = take_columns(&mut area, slider as u16);
-            app.mouse.add(track, Target::Volume);
+            app.mouse.add(track, volume_label);
             control(f, &mut track, &"━".repeat(index), accent);
             control(f, &mut track, "●", Style::default().fg(t.fg).bold());
             control(
@@ -904,8 +979,7 @@ fn draw_controls(f: &mut Frame, app: &mut App, row: Rect, title: Option<&str>) {
             .add(control(f, &mut area, plus, button_style), Target::VolumeStep(1));
         if percent_width != 0 {
             let percent = format!("{:>3}%", (app.settings.volume * 100.0).round());
-            app.mouse
-                .add(control(f, &mut area, &percent, accent), Target::VolumeLabel);
+            app.mouse.add(control(f, &mut area, &percent, accent), volume_label);
         }
     };
 
@@ -1053,25 +1127,94 @@ pub(super) fn draw_transport(f: &mut Frame, app: &mut App, area: Rect, show_titl
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)]).split(inner);
     draw_controls(f, app, rows[0], title.as_deref().filter(|_| !narrow));
     draw_progress(f, app, rows[1]);
-    let q = format!(
-        "{} {}  │  {} {}{}",
-        app.t("src"),
-        source_line(app),
-        app.t("out"),
-        output_line(app),
-        if !app.settings.bit_perfect
-            && app.settings.replaygain != ReplayGainMode::Off
-            && app.settings.output_mode == OutputMode::Dsp
-        {
-            format!("  │  RG {:+.1} dB", app.rg_applied_db)
-        } else {
-            String::new()
+    draw_output_control(f, app, rows[2], true);
+}
+
+fn draw_output_control(f: &mut Frame, app: &mut App, mut row: Rect, show_source: bool) {
+    let dim = Style::default().fg(th().dim);
+    if show_source && row.width >= 32 {
+        let source = format!("{} {}", app.t("src"), source_line(app));
+        let prefix = format!("{}  │  ", truncate(&source, (row.width / 2 - 5) as usize));
+        control(f, &mut row, &prefix, dim);
+    }
+    let mut output = row;
+    let label = format!("{} ▾ ", app.t("out"));
+    control(f, &mut row, &label, Style::default().fg(th().accent).bold());
+    let mut detail = output_line(app);
+    if show_source
+        && !app.settings.bit_perfect
+        && app.settings.replaygain != ReplayGainMode::Off
+        && app.settings.output_mode == OutputMode::Dsp
+    {
+        detail.push_str(&format!("  │  RG {:+.1} dB", app.rg_applied_db));
+    }
+    let detail = truncate(&detail, row.width as usize);
+    control(f, &mut row, &detail, dim);
+    output.width -= row.width;
+    app.mouse.add(output, Target::OutputPicker);
+}
+
+fn draw_output_picker(f: &mut Frame, app: &mut App, area: Rect) {
+    if area.height < 3 || area.width < 5 {
+        app.close_output_picker();
+        return;
+    }
+    let count = app.devices.len() + 1;
+    let summaries = if area.height >= 5 { 2 } else { 0 };
+    let height = (count + 2 + usize::from(summaries)).min(area.height as usize) as u16;
+    let rect = centered(area, 76, height);
+    let panel = block(app.t("set_device"))
+        .title_bottom(Line::from(" ↑↓ · Enter · F5 · Esc ").right_aligned())
+        .style(th().base());
+    let mut list = panel.inner(rect);
+    f.render_widget(Clear, rect);
+    f.render_widget(panel, rect);
+
+    if summaries > 0 {
+        let active = app
+            .status
+            .output
+            .as_ref()
+            .map_or(app.t("no_output"), |o| &o.device_name);
+        let profile = app.settings.loaded_profile_device().map_or("—", |id| {
+            app.devices.iter().find(|d| d.id == id).map_or(id, |d| &d.name)
+        });
+        let text = [
+            format!("{} · {active}", app.t("output_active")),
+            format!("{} · {profile}", app.t("output_profile")),
+        ];
+        for (row, line) in list.rows().zip(text) {
+            f.render_widget(
+                Paragraph::new(truncate(&line, row.width as usize)).style(Style::default().fg(th().accent)),
+                row,
+            );
         }
+        list.y += summaries;
+        list.height -= summaries;
+    }
+
+    let item = |name: &str, chosen: bool| {
+        let mark = if chosen { "✓ " } else { "  " };
+        ListItem::new(format!(
+            "{mark}{}",
+            truncate(name, list.width.saturating_sub(4) as usize)
+        ))
+    };
+    let items = std::iter::once(item(app.t("default_device"), app.settings.device.is_none())).chain(
+        app.devices
+            .iter()
+            .map(|d| item(&d.name, app.settings.device.as_ref() == Some(&d.id))),
     );
-    f.render_widget(
-        Paragraph::new(truncate(&q, rows[2].width as usize)).style(Style::default().fg(th().dim)),
-        rows[2],
+    let mut state = app.mouse.state(Panel::Outputs, Some(app.device_sel), count, list);
+    f.render_stateful_widget(
+        List::new(items)
+            .highlight_style(th().sel())
+            .highlight_spacing(HighlightSpacing::Always)
+            .highlight_symbol("› "),
+        list,
+        &mut state,
     );
+    app.mouse.rows(Panel::Outputs, list, state.offset(), count);
 }
 
 fn draw_lyrics(f: &mut Frame, app: &mut App, area: Rect) {
@@ -1083,6 +1226,33 @@ fn draw_lyrics(f: &mut Frame, app: &mut App, area: Rect) {
     let b = block(&format!("{}   {}   · Esc", app.t("act_lyrics"), title));
     let inner = b.inner(rows[0]);
     f.render_widget(b, rows[0]);
+    draw_lyrics_lines(f, app, inner);
+    draw_transport(f, app, rows[1], true);
+    draw_status(f, app, rows[2]);
+}
+
+fn draw_lyrics_focus(f: &mut Frame, app: &App, area: Rect) -> bool {
+    let panel = block(app.t("layout_lyrics_focus"));
+    let inner = panel.inner(area);
+    f.render_widget(panel, area);
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    let track = app.current_track();
+    let title = match track {
+        Some(track) if !track.artist.is_empty() => format!("{} · {}", track.artist, track.title),
+        Some(track) => track.title.clone(),
+        None => app.t("nothing_playing").into(),
+    };
+    f.render_widget(
+        Paragraph::new(truncate(&title, rows[0].width as usize))
+            .centered()
+            .style(Style::default().fg(th().fg).bold()),
+        rows[0],
+    );
+    draw_lyrics_lines(f, app, rows[1]);
+    track.is_some() && !rows[0].is_empty()
+}
+
+fn draw_lyrics_lines(f: &mut Frame, app: &App, inner: Rect) {
     let lines = &app.lyrics.lines;
     if lines.is_empty() {
         let hint = if app.status.path.is_some() {
@@ -1119,8 +1289,6 @@ fn draw_lyrics(f: &mut Frame, app: &mut App, area: Rect) {
             .collect();
         f.render_widget(Paragraph::new(visible), inner);
     }
-    draw_transport(f, app, rows[1], true);
-    draw_status(f, app, rows[2]);
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
@@ -1128,6 +1296,8 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(m, Style::default().fg(th().warn))
     } else if let Some(p) = app.import_progress.as_deref().or(app.scan_progress.as_deref()) {
         Span::styled(p, Style::default().fg(th().accent))
+    } else if app.screen == Screen::Main && app.level().nav == Nav::Queue {
+        Span::styled(app.t("hint_queue_reorder"), Style::default().fg(th().dim))
     } else {
         Span::styled(app.t("hint_main"), Style::default().fg(th().dim))
     };
@@ -1273,6 +1443,7 @@ fn draw_mini(f: &mut Frame, app: &mut App, area: Rect, demo: bool) {
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(if demo { 0 } else { 1 }),
+        Constraint::Length(u16::from(!demo && inner.height >= 4)),
     ])
     .split(inner);
     let w = inner.width as usize;
@@ -1299,6 +1470,7 @@ fn draw_mini(f: &mut Frame, app: &mut App, area: Rect, demo: bool) {
         f.render_widget(Paragraph::new(Span::styled(truncate(&title, w), title_style)), rows[0]);
         draw_progress(f, app, rows[1]);
         draw_controls(f, app, rows[3], None);
+        draw_output_control(f, app, rows[4], false);
     }
     SpectrumWidget {
         bars: &bars,
@@ -1637,14 +1809,7 @@ fn setting_value(app: &App, item: SettingItem) -> String {
                 ColorScheme::Lime => "color_lime",
             })
             .into(),
-        SettingItem::Layout => app
-            .t(match s.appearance.layout {
-                LayoutStyle::Vinyl => "layout_vinyl",
-                LayoutStyle::Hifi => "layout_hifi",
-                LayoutStyle::Minimal => "layout_minimal",
-                LayoutStyle::Cassette => "layout_cassette",
-            })
-            .into(),
+        SettingItem::Layout => app.t(s.appearance.layout.label_key()).into(),
         SettingItem::PlaybackAlignment | SettingItem::VolumeAlignment => {
             let alignment = if item == SettingItem::PlaybackAlignment {
                 s.appearance.playback_alignment
@@ -1965,6 +2130,9 @@ fn draw_settings(f: &mut Frame, app: &mut App, area: Rect) {
         };
         let row = Rect::new(inner.x, inner.y + y as u16, inner.width, 1);
         app.mouse.add(row, Target::Row(Panel::Settings, idx));
+        if items_flat[idx] == SettingItem::Volume && super::mouse::volume_enabled(app) {
+            app.mouse.volume_scroll = Rect::new(left, row.y, right - left + 1, 1).intersection(row);
+        }
         for (x, code) in [
             (left, ratatui::crossterm::event::KeyCode::Left),
             (right, ratatui::crossterm::event::KeyCode::Right),
@@ -2311,8 +2479,13 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(b, r);
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).split(inner);
     draw_input_line(f, &s.input, rows[0], "/ ");
+    let hint = if s.pending.is_some() {
+        "searching_local"
+    } else {
+        "hint_search"
+    };
     f.render_widget(
-        Paragraph::new(app.t("hint_search")).style(Style::default().fg(th().dim)),
+        Paragraph::new(app.t(hint)).style(Style::default().fg(th().dim)),
         rows[1],
     );
     let items: Vec<ListItem> = s

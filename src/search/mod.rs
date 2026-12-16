@@ -8,6 +8,7 @@
 //! * `ExternalSearch` — переход на проверенную страницу поиска магазина (или в каталог
 //!   с копированием запроса). Это не оффер: URL карточки не угадывается.
 
+pub mod local;
 pub mod matching;
 pub mod providers;
 pub mod worker;
