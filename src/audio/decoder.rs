@@ -1,16 +1,24 @@
-//! Потоковое декодирование через Symphonia (FLAC, WAV, MP3, Ogg Vorbis, ALAC, AIFF…).
+//! Потоковое декодирование через Symphonia (FLAC, WAV, MP3, Opus, Vorbis, ALAC, AIFF…).
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_ADPCM_IMA_WAV, CODEC_ID_ADPCM_MS, CODEC_ID_OPUS};
 use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::well_known::FORMAT_ID_WAVE;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
+
+use super::adpcm_wave::AdpcmWave;
 
 /// Параметры исходника, как они есть в файле.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -25,7 +33,7 @@ pub struct SourceInfo {
 }
 
 pub struct Decoder {
-    format: Option<Box<dyn FormatReader>>,
+    format: Option<Demuxer>,
     decoder: Option<Box<dyn AudioDecoder>>,
     dsd: Option<super::dsd::Dsd>,
     track_id: u32,
@@ -44,6 +52,30 @@ pub struct Decoder {
     pub decode_errors: u32,
 }
 
+enum Demuxer {
+    Standard(Box<dyn FormatReader>),
+    Adpcm(AdpcmWave),
+}
+
+impl Demuxer {
+    fn next_packet(&mut self) -> symphonia::core::errors::Result<Option<Packet>> {
+        match self {
+            Self::Standard(format) => format.next_packet(),
+            Self::Adpcm(format) => format.next_packet(),
+        }
+    }
+}
+
+fn codecs() -> &'static CodecRegistry {
+    static CODECS: OnceLock<CodecRegistry> = OnceLock::new();
+    CODECS.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        registry
+    })
+}
+
 fn codec_name(path: &Path, id: AudioCodecId) -> String {
     use symphonia::core::codecs::audio::well_known::*;
     let ext = path
@@ -55,6 +87,8 @@ fn codec_name(path: &Path, id: AudioCodecId) -> String {
         CODEC_ID_FLAC => "FLAC".into(),
         CODEC_ID_ALAC => "ALAC".into(),
         CODEC_ID_VORBIS => "Vorbis".into(),
+        CODEC_ID_OPUS => "Opus".into(),
+        CODEC_ID_MP2 => "MP2".into(),
         CODEC_ID_MP3 => "MP3".into(),
         CODEC_ID_AAC => "AAC".into(),
         _ => {
@@ -126,7 +160,7 @@ impl Decoder {
             .and_then(|p| p.audio())
             .ok_or_else(|| anyhow!("нет параметров аудиокодека"))?
             .clone();
-        let decoder = symphonia::default::get_codecs()
+        let decoder = codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
             .map_err(|e| anyhow!("кодек не поддерживается: {e}"))?;
         let sample_rate = params.sample_rate.ok_or_else(|| anyhow!("неизвестна частота"))?;
@@ -147,8 +181,16 @@ impl Decoder {
             dsd_rate: None,
         };
         let track_frames = track.num_frames;
+        let track_id = track.id;
+        let format = if format.format_info().format == FORMAT_ID_WAVE
+            && matches!(params.codec, CODEC_ID_ADPCM_IMA_WAV | CODEC_ID_ADPCM_MS)
+        {
+            Demuxer::Adpcm(AdpcmWave::new(format.into_inner(), &params, channels, track_frames)?)
+        } else {
+            Demuxer::Standard(format)
+        };
         let mut result = Self {
-            track_id: track.id,
+            track_id,
             format: Some(format),
             decoder: Some(decoder),
             dsd: None,
@@ -253,7 +295,9 @@ impl Decoder {
                 continue;
             }
             let pts = self.ts_to_secs(packet.pts);
-            match self.decoder.as_mut().context("Missing audio decoder")?.decode(&packet) {
+            let decoder = self.decoder.as_mut().context("Missing audio decoder")?;
+            let trim_opus = decoder.codec_params().codec == CODEC_ID_OPUS;
+            match decoder.decode(&packet) {
                 Ok(audio) => {
                     let n = audio.samples_interleaved();
                     if n == 0 {
@@ -281,19 +325,30 @@ impl Decoder {
                     } else {
                         audio.copy_to_slice_interleaved(&mut self.buf[..]);
                     }
-                    let skip = self.skip_frames.min(n / self.info.channels);
-                    self.skip_frames -= skip;
+                    let frames = n / self.info.channels;
+                    // The Opus decoder returns every frame; Ogg puts pre-skip and padding in the packet.
+                    let (trim_start, end) = if trim_opus {
+                        (
+                            packet.trim_start.get() as usize,
+                            frames.saturating_sub(packet.trim_end.get() as usize),
+                        )
+                    } else {
+                        (0, frames)
+                    };
+                    let skip = self.skip_frames.max(trim_start).min(end);
+                    self.skip_frames = self.skip_frames.saturating_sub(frames);
                     let offset = skip * self.info.channels;
-                    if offset == n {
+                    if skip == end {
                         continue;
                     }
+                    let available = (end - skip) * self.info.channels;
                     self.last_pts_secs = pts + (skip as f64 - self.start_frame as f64) / self.info.sample_rate as f64;
                     let count = if let Some(left) = &mut self.remaining {
-                        let take = (*left).min(((n - offset) / self.info.channels) as u64);
+                        let take = (*left).min((end - skip) as u64);
                         *left -= take;
                         take as usize * self.info.channels
                     } else {
-                        n - offset
+                        available
                     };
                     return Ok(Some(&self.buf[offset..offset + count]));
                 }
@@ -319,21 +374,24 @@ impl Decoder {
         let rate = self.info.sample_rate as f64;
         let secs = secs.max(0.0) + self.start_frame as f64 / rate;
         let time = Time::try_from_secs_f64(secs).unwrap_or(Time::ZERO);
-        let seeked = self
-            .format
-            .as_mut()
-            .context("Missing audio reader")?
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Time {
-                    time,
-                    track_id: Some(self.track_id),
-                },
-            )
-            .map_err(|e| anyhow!("перемотка не удалась: {e}"))?;
+        let actual_ts = match self.format.as_mut().context("Missing audio reader")? {
+            Demuxer::Standard(format) => {
+                format
+                    .seek(
+                        SeekMode::Accurate,
+                        SeekTo::Time {
+                            time,
+                            track_id: Some(self.track_id),
+                        },
+                    )
+                    .map_err(|e| anyhow!("перемотка не удалась: {e}"))?
+                    .actual_ts
+            }
+            Demuxer::Adpcm(format) => format.seek((secs * rate).round() as u64)?,
+        };
         self.decoder.as_mut().context("Missing audio decoder")?.reset();
         self.eof = false;
-        let actual = self.ts_to_secs(seeked.actual_ts);
+        let actual = self.ts_to_secs(actual_ts);
         // После освобождения WASAPI на паузе не проигрывать начало пакета повторно.
         self.skip_frames = ((secs - actual).max(0.0) * rate).round() as usize;
         self.last_pts_secs = (actual + self.skip_frames as f64 / rate - self.start_frame as f64 / rate).max(0.0);
@@ -416,6 +474,72 @@ mod tests {
         let pos = d.seek(0.5).unwrap();
         assert!((pos - 0.5).abs() < 0.05);
         assert!(d.next_block().unwrap().is_some());
+    }
+
+    #[test]
+    fn wav_adpcm_seek_matches_sequential_decoding() {
+        const RATE: u32 = 8_000;
+        const BLOCK_BYTES: u16 = 16;
+        const BLOCKS: usize = 200;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (tag, frames_per_block) in [(0x11_u16, 25_u16), (0x02, 20)] {
+            let mut fmt = Vec::new();
+            fmt.extend(tag.to_le_bytes());
+            fmt.extend(1_u16.to_le_bytes()); // mono
+            fmt.extend(RATE.to_le_bytes());
+            fmt.extend((RATE * u32::from(BLOCK_BYTES) / u32::from(frames_per_block)).to_le_bytes());
+            fmt.extend(BLOCK_BYTES.to_le_bytes());
+            fmt.extend(4_u16.to_le_bytes());
+            let extra_size: u16 = if tag == 0x11 { 2 } else { 32 };
+            fmt.extend(extra_size.to_le_bytes());
+            fmt.extend(frames_per_block.to_le_bytes());
+            if tag == 0x02 {
+                fmt.extend(7_u16.to_le_bytes());
+                for coefficient in [256_i16, 0, 512, -256, 0, 0, 192, 64, 240, 0, 460, -208, 392, -232] {
+                    fmt.extend(coefficient.to_le_bytes());
+                }
+            }
+
+            let mut data = Vec::new();
+            for idx in 0..BLOCKS {
+                let mut block = [0; BLOCK_BYTES as usize];
+                let seed = (100 + 10 * idx as i16).to_le_bytes();
+                if tag == 0x11 {
+                    block[..2].copy_from_slice(&seed);
+                } else {
+                    block[1] = 16; // initial delta
+                    block[3..5].copy_from_slice(&seed);
+                    block[5..7].copy_from_slice(&seed);
+                }
+                data.extend(block);
+            }
+
+            let mut wav = b"RIFF".to_vec();
+            wav.extend(((4 + 8 + fmt.len() + 8 + data.len()) as u32).to_le_bytes());
+            wav.extend(b"WAVEfmt ");
+            wav.extend((fmt.len() as u32).to_le_bytes());
+            wav.extend(fmt);
+            wav.extend(b"data");
+            wav.extend((data.len() as u32).to_le_bytes());
+            wav.extend(data);
+            let path = dir.path().join(format!("adpcm-{tag}.wav"));
+            std::fs::write(&path, wav).unwrap();
+
+            let mut decoder = Decoder::open(&path).unwrap();
+            let mut samples = Vec::new();
+            while let Some(block) = decoder.next_block().unwrap() {
+                samples.extend_from_slice(block);
+            }
+            assert_eq!(samples.len(), BLOCKS * usize::from(frames_per_block));
+            assert_ne!(samples[0], samples[samples.len() / 2]);
+            for frame in [samples.len() / 2 + 3, 11, samples.len() - 3] {
+                let time = frame as f64 / f64::from(RATE);
+                assert!((decoder.seek(time).unwrap() - time).abs() < 1e-8);
+                let block = decoder.next_block().unwrap().unwrap();
+                assert_eq!(block, &samples[frame..frame + block.len()]);
+            }
+        }
     }
 
     #[test]

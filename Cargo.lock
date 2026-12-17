@@ -2944,6 +2944,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "symphonia-opus"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5af6bc6d58f41f4f5107f0b58c2f128fd24531b104bc3ef13e1e50785994c63c"
+dependencies = [
+ "log",
+ "symphonia-core",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "syn"
 version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3946,6 +3957,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symphonia",
+ "symphonia-opus",
  "tempfile",
  "toml",
  "unicode-normalization",

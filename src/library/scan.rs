@@ -144,10 +144,12 @@ pub fn read_track(path: &Path) -> Result<Track> {
                 sample_rate: props.sample_rate().unwrap_or(0),
                 bits: props.bit_depth().unwrap_or(0) as u32,
                 channels: props.channels().unwrap_or(0) as u32,
-                codec: codec_from_ext.clone(),
+                codec: codec_from_ext,
                 ..Default::default()
             };
-            if codec_from_ext == "M4A" {
+            if tagged.file_type() == lofty::file::FileType::Opus {
+                t.codec = "Opus".into();
+            } else if matches!(t.codec.as_str(), "M4A" | "M4B") {
                 t.codec = if t.bits > 0 { "ALAC".into() } else { "AAC".into() };
             }
             if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {

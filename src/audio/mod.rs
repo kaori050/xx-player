@@ -4,6 +4,7 @@
 //! (`EngineEvent`). DSP выполняется в callback устройства (`dsp::CallbackState`),
 //! поэтому изменения EQ и громкости слышны сразу, а не после опустошения очереди.
 
+mod adpcm_wave;
 pub mod autoeq;
 pub mod decoder;
 pub mod dsd;

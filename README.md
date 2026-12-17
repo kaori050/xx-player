@@ -22,8 +22,10 @@ XX Player indexes your music folders in SQLite and plays files where they are.
 It opens in a 90s Hi-Fi layout with a spectrum display and stereo level meters.
 Press `O` to cycle through layouts, or `V` to fit the player into a small terminal pane.
 
-The library scans `.flac`, `.wav`, `.mp3`, `.ogg`, `.oga`, `.m4a`, `.alac`, `.aif`, `.aiff`, `.caf`, `.dsf`, and `.dff` files.
-Playback depends on the codec inside the file.
+The library scans `.aac`, `.aif`, `.aifc`, `.aiff`, `.alac`, `.caf`, `.dff`, `.dsf`, `.flac`, `.m4a`, `.m4b`,
+`.mka`, `.mp2`, `.mp3`, `.oga`, `.ogg`, `.opus`, `.wav`, and `.webm` files.
+Playback depends on the codec inside the file. Opus plays in Ogg, Matroska, and WebM, and WAV seeking also
+works with IMA and Microsoft ADPCM.
 Local playback works offline. Network access is off by default.
 
 ## Screenshots
