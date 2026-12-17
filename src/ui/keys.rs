@@ -475,6 +475,9 @@ fn handle_main(app: &mut App, k: KeyEvent) {
         }
     }
     match k.code {
+        KeyCode::Left | KeyCode::Right if !shift && app.mouse.album_picker && super::layouts::album_nav(app) => {
+            super::layouts::step_album(app, if k.code == KeyCode::Left { -1 } else { 1 });
+        }
         KeyCode::Up | KeyCode::Down if shift && app.level().nav == Nav::Queue => {
             let from = app.level().sel;
             let to = if k.code == KeyCode::Up {
@@ -507,6 +510,14 @@ fn handle_main(app: &mut App, k: KeyEvent) {
         }
         KeyCode::Left | KeyCode::Backspace | KeyCode::Esc if !shift => app.pop_nav(),
         KeyCode::Tab => {
+            if app.mouse.split_queue {
+                if app.level().nav == Nav::Queue {
+                    select_tab(app, NarrowTab::Library);
+                } else {
+                    super::layouts::focus_queue(app);
+                }
+                return;
+            }
             let tab = match app.narrow_tab {
                 NarrowTab::Library => NarrowTab::Info,
                 NarrowTab::Info => NarrowTab::Queue,
@@ -1000,8 +1011,8 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
             app.needs_clear = true;
         }
         SettingItem::Layout => {
-            s.appearance.layout = cycle(LayoutStyle::ALL, s.appearance.layout, d);
-            app.needs_clear = true;
+            let layout = cycle(LayoutStyle::ALL, s.appearance.layout, d);
+            app.set_layout(layout);
         }
         SettingItem::PlaybackAlignment => {
             s.appearance.playback_alignment = cycle(ControlAlignment::ALL, s.appearance.playback_alignment, d);

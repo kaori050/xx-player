@@ -65,14 +65,10 @@ fn position(frame: &str, text: &str) -> (u16, u16) {
 }
 
 #[test]
-fn cassette_visualizer_and_parametric_controls() {
+fn fullscreen_visualizer_and_parametric_controls() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(paths(dir.path()), false, false).unwrap();
     key(&mut app, KeyCode::Esc);
-    key(&mut app, KeyCode::Char('o'));
-    key(&mut app, KeyCode::Char('o'));
-    assert_eq!(app.settings.appearance.layout, crate::config::LayoutStyle::Cassette);
-    assert!(render(&mut app, 110, 28).contains("TYPE I"));
     key(&mut app, KeyCode::F(4));
     assert_eq!(app.screen, Screen::Visualizer);
     assert!(render(&mut app, 96, 25).contains("Spectrum"));
@@ -1128,6 +1124,9 @@ fn all_color_layout_combinations_render() {
                 match l {
                     LayoutStyle::Hifi => assert!(s.contains("XX-90") && s.contains("┏━┓"), "{s}"),
                     LayoutStyle::Minimal => assert!(!s.contains("Винил") && !s.contains("XX-90")),
+                    LayoutStyle::QueueFocus => assert!(s.contains(app.t("queue")), "{s}"),
+                    LayoutStyle::AlbumBrowser => assert!(s.contains(app.t("albums")), "{s}"),
+                    LayoutStyle::WaveformDeck => assert!(s.contains(app.t("wave_next")), "{s}"),
                     _ => assert!(s.contains(app.t(l.label_key())), "{s}"),
                 }
             }
@@ -1145,8 +1144,10 @@ fn layout_cycle_and_lyrics_panel_in_the_library() {
     key(&mut app, KeyCode::Esc);
     let order = [
         LayoutStyle::Minimal,
-        LayoutStyle::Cassette,
         LayoutStyle::LyricsFocus,
+        LayoutStyle::QueueFocus,
+        LayoutStyle::AlbumBrowser,
+        LayoutStyle::WaveformDeck,
         LayoutStyle::Vinyl,
         LayoutStyle::Hifi,
     ];
@@ -1174,6 +1175,101 @@ fn layout_cycle_and_lyrics_panel_in_the_library() {
     assert_eq!(app.screen, Screen::Main);
     let frame = render(&mut app, 120, 26);
     assert!(frame.contains("First line") && frame.contains("Next line"), "{frame}");
+}
+
+#[test]
+fn queue_layout_moves_tracks_without_losing_library_selection() {
+    use crate::config::LayoutStyle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library_app(dir.path());
+    app.set_layout(LayoutStyle::QueueFocus);
+    app.push_nav(Nav::AllTracks);
+    app.move_sel(1);
+    let selection = app.level().sel;
+    let paths = ["queue-one.wav", "queue-two.wav", "queue-three.wav"].map(|name| dir.path().join(name));
+    app.enqueue(paths.to_vec());
+
+    let frame = render(&mut app, 120, 25);
+    let from = position(&frame, "queue-one.wav");
+    let to = position(&frame, "queue-three.wav");
+    assert!(click(&mut app, from.0, from.1));
+    pointer(&mut app, to.0, to.1, MouseEventKind::Drag(MouseButton::Left));
+    pointer(&mut app, to.0, to.1, MouseEventKind::Up(MouseButton::Left));
+    assert_eq!(app.queue, [paths[1].clone(), paths[2].clone(), paths[0].clone()]);
+
+    render(&mut app, 120, 25);
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(app.level().nav, Nav::AllTracks);
+    assert_eq!(app.level().sel, selection);
+}
+
+#[test]
+fn album_layout_switches_to_the_clicked_album_tracklist() {
+    use crate::config::LayoutStyle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("alpha.flac");
+    let b = dir.path().join("beta.flac");
+    for (path, album, title) in [(&a, "Album Alpha", "Alpha Track"), (&b, "Album Beta", "Beta Track")] {
+        testgen::write_flac_sine(path, 44_100, 16, 2, 1.0, 440.0, &[("ALBUM", album), ("TITLE", title)]).unwrap();
+    }
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.add_root(dir.path());
+    super::acceptance::wait_for(&mut app, "index", 5, |app| app.tracks.len() == 2);
+    app.screen = Screen::Main;
+    app.set_layout(LayoutStyle::AlbumBrowser);
+    let frame = render(&mut app, 120, 26);
+    let (x, y) = position(&frame, "Album Beta");
+    assert!(click(&mut app, x, y));
+    let frame = render(&mut app, 120, 26);
+    assert!(frame.contains("Beta Track"), "{frame}");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.queue,
+        [app.tracks
+            .iter()
+            .find(|t| t.album == "Album Beta")
+            .unwrap()
+            .path
+            .clone()]
+    );
+}
+
+#[test]
+fn waveform_layout_renders_the_track_and_seeks_from_the_graph() {
+    use super::acceptance::wait_for;
+    use crate::audio::PlayState;
+    use crate::config::LayoutStyle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("Waveform test.wav");
+    let mut samples = vec![0.0; 8_000 * 4];
+    samples[8_000 * 2..].fill(0.5);
+    testgen::write_wav(&audio, 8_000, 16, 1, &samples).unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.screen = Screen::Main;
+    app.set_layout(LayoutStyle::WaveformDeck);
+    app.play_queue(vec![audio], 0);
+    wait_for(&mut app, "playing", 4, |a| a.status.state == PlayState::Playing);
+    app.toggle_pause();
+    render(&mut app, 120, 28);
+    wait_for(&mut app, "waveform", 4, |a| {
+        a.status.state == PlayState::Paused && matches!(a.waveform.result, Some(Ok(_)))
+    });
+    let wave = app.waveform.result.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(wave.duration, 4.0);
+    assert_eq!(wave.peaks[0], 0);
+    assert_eq!(wave.peaks.last().copied(), Some(180));
+    let frame = render(&mut app, 120, 28);
+    assert!(frame.contains("┃"), "{frame}");
+    assert!(click(&mut app, 89, 3));
+    wait_for(&mut app, "clicked graph position", 4, |a| {
+        (a.engine.position() - 3.0).abs() < 0.1
+    });
+    app.set_layout(LayoutStyle::Hifi);
+    app.tick();
+    assert!(app.waveform.result.is_none());
 }
 
 #[test]

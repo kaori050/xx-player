@@ -19,6 +19,7 @@ pub(super) const VOLUME_POSITIONS: u16 = 101;
 pub enum Panel {
     Library,
     Queue,
+    AlbumTracks,
     Settings,
     Browse,
     Roots,
@@ -38,6 +39,7 @@ pub enum Target {
     Band(usize),
     Tab(NarrowTab),
     FlacTab(Tab),
+    Album(usize),
     Back,
     Previous,
     PlayPause,
@@ -78,6 +80,10 @@ pub struct Mouse {
     areas: Vec<(Rect, Target)>,
     offsets: HashMap<Panel, usize>,
     scroll: Rect,
+    queue_scroll: Rect,
+    album_scroll: Rect,
+    pub(super) split_queue: bool,
+    pub(super) album_picker: bool,
     last: Option<(Target, Position, Instant)>,
     drag: Option<SliderDrag>,
     queue_drag: Option<QueueDrag>,
@@ -88,6 +94,10 @@ impl Mouse {
         self.areas.clear();
         self.volume_scroll = Rect::default();
         self.scroll = Rect::default();
+        self.queue_scroll = Rect::default();
+        self.album_scroll = Rect::default();
+        self.split_queue = false;
+        self.album_picker = false;
     }
 
     pub fn cancel(&mut self) {
@@ -146,7 +156,11 @@ impl Mouse {
     }
 
     pub fn rows(&mut self, panel: Panel, inner: Rect, first: usize, len: usize) {
-        self.scroll = inner;
+        match panel {
+            Panel::Queue => self.queue_scroll = inner,
+            Panel::AlbumTracks => self.album_scroll = inner,
+            _ => self.scroll = inner,
+        }
         for (i, rect) in inner.rows().enumerate().take(len.saturating_sub(first)) {
             self.add(rect, Target::Row(panel, first + i));
         }
@@ -168,7 +182,7 @@ pub(super) fn volume_thumb(volume: f32, width: u16) -> u16 {
 fn adjust_slider(app: &mut App, target: Target, area: Rect, pos: Position) {
     match target {
         Target::Seek => {
-            if let Some(duration) = app.status.duration.filter(|d| d.is_finite() && *d > 0.0)
+            if let Some(duration) = app.seek_duration()
                 && app.status.state != PlayState::Stopped
             {
                 app.engine.send(Command::Seek(fraction(area, pos.x) * duration));
@@ -266,7 +280,22 @@ pub fn handle(app: &mut App, event: MouseEvent) -> bool {
             app.change_volume(if code == KeyCode::Up { 1 } else { -1 });
             return true;
         }
+        if app.mouse.queue_scroll.contains(pos) {
+            super::layouts::focus_queue(app);
+            press(app, code);
+            return true;
+        }
+        if app.mouse.album_scroll.contains(pos)
+            && let Some(index) = super::layouts::selected_album(app)
+        {
+            super::layouts::open_album(app, index);
+            press(app, code);
+            return true;
+        }
         if app.mouse.scroll.contains(pos) {
+            if app.mouse.split_queue && app.level().nav == crate::app::Nav::Queue {
+                keys::select_tab(app, NarrowTab::Library);
+            }
             press(app, code);
             return true;
         }
@@ -306,8 +335,14 @@ pub fn handle(app: &mut App, event: MouseEvent) -> bool {
                     app.choose_output(i);
                     return true;
                 }
-                Panel::Library => app.levels.last_mut().unwrap().sel = i,
+                Panel::Library => {
+                    if app.mouse.split_queue && app.level().nav == crate::app::Nav::Queue {
+                        keys::select_tab(app, NarrowTab::Library);
+                    }
+                    app.levels.last_mut().unwrap().sel = i;
+                }
                 Panel::Queue => {
+                    super::layouts::focus_queue(app);
                     app.levels.last_mut().unwrap().sel = i;
                     app.mouse.queue_drag = Some(QueueDrag {
                         from: i,
@@ -317,6 +352,13 @@ pub fn handle(app: &mut App, event: MouseEvent) -> bool {
                         double_click,
                     });
                     return true;
+                }
+                Panel::AlbumTracks => {
+                    let Some(index) = super::layouts::selected_album(app) else {
+                        return false;
+                    };
+                    super::layouts::open_album(app, index);
+                    app.levels.last_mut().unwrap().sel = i;
                 }
                 Panel::Settings => {
                     if app.settings_sel != i {
@@ -362,6 +404,7 @@ pub fn handle(app: &mut App, event: MouseEvent) -> bool {
             press(app, code);
         }
         Target::Band(i) => app.eq_sel = i,
+        Target::Album(i) => super::layouts::open_album(app, i),
         Target::Tab(tab) => keys::select_tab(app, tab),
         Target::FlacTab(tab) => {
             if app.flac.as_ref().is_some_and(|p| p.tab != tab) {

@@ -10,6 +10,7 @@ pub mod flac;
 pub mod hotkeys;
 pub mod input;
 pub mod keys;
+mod layouts;
 pub mod mouse;
 #[cfg(windows)]
 mod system_media;

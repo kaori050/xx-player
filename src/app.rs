@@ -17,7 +17,7 @@ use crate::audio::dsp::Shared;
 use crate::audio::eq::{self, EQ_PRESETS};
 use crate::audio::output::{self, DeviceEntry};
 use crate::audio::{Command, EngineEvent, EngineHandle, PlayState, Status};
-use crate::config::{LibraryFilter, OutputMode, Paths, ReplayGainMode, Settings, StartupMode};
+use crate::config::{LayoutStyle, LibraryFilter, OutputMode, Paths, ReplayGainMode, Settings, StartupMode};
 use crate::cover::{CoverCommand, CoverJob, CoverResult, CoverService};
 use crate::i18n::{Lang, tr};
 use crate::library::scan::{ScanEvent, ScanJob, Scanner, TrackIndex};
@@ -206,7 +206,9 @@ pub struct App {
     pub verified: HashMap<PathBuf, crate::library::verify::VerifyReport>,
     pub analyzer: Analyzer,
     pub visual_view: crate::ui::visualizer::View,
-    pub spectrogram: crate::visual::TrackSpectrogram,
+    pub spectrogram: crate::visual::TrackAnalysis<crate::visual::Spectrogram>,
+    pub waveform: crate::visual::TrackAnalysis<crate::visual::TrackWaveform>,
+    pub waveform_visible: bool,
     analysis: Option<HeapCons<f32>>,
     analysis_tmp: Vec<f32>,
     pub analysis_active: bool,
@@ -255,7 +257,7 @@ pub struct App {
     queue_dirty: bool,
     pub session_dirty: bool,
     last_position: f64,
-    items_cache: Option<(Nav, Arc<[Item]>)>,
+    items_cache: [Option<(Nav, Arc<[Item]>)>; 2],
 }
 
 impl App {
@@ -350,6 +352,8 @@ impl App {
             analyzer: Analyzer::new(),
             visual_view: Default::default(),
             spectrogram: Default::default(),
+            waveform: Default::default(),
+            waveform_visible: false,
             analysis: None,
             analysis_tmp: vec![0.0; 1 << 15],
             analysis_active: false,
@@ -395,8 +399,11 @@ impl App {
             queue_dirty,
             session_dirty: false,
             last_position: 0.0,
-            items_cache: None,
+            items_cache: Default::default(),
         };
+        if app.settings.appearance.layout == LayoutStyle::AlbumBrowser {
+            app.push_nav(Nav::Albums { artist: None });
+        }
         if let Some(e) = settings_err {
             app.notify(format!("{}: {e}", app.t("settings_error")));
         }
@@ -505,12 +512,14 @@ impl App {
     }
 
     pub fn bump(&mut self) {
-        self.items_cache = None;
+        self.items_cache = Default::default();
     }
 
-    fn invalidate_items(&mut self, matches: impl FnOnce(&Nav) -> bool) {
-        if self.items_cache.as_ref().is_some_and(|(nav, _)| matches(nav)) {
-            self.items_cache = None;
+    fn invalidate_items(&mut self, matches: impl Fn(&Nav) -> bool) {
+        for entry in &mut self.items_cache {
+            if entry.as_ref().is_some_and(|(nav, _)| matches(nav)) {
+                *entry = None;
+            }
         }
     }
 
@@ -675,13 +684,22 @@ impl App {
 
     pub fn items(&mut self) -> Arc<[Item]> {
         let nav = self.level().nav.clone();
-        if let Some((n, items)) = &self.items_cache
-            && *n == nav
+        self.items_for(&nav)
+    }
+
+    pub fn items_for(&mut self, nav: &Nav) -> Arc<[Item]> {
+        if let Some(i) = self
+            .items_cache
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|(n, _)| n == nav))
         {
+            self.items_cache.swap(0, i);
+            let (_, items) = self.items_cache[0].as_ref().unwrap();
             return items.clone();
         }
-        let items: Arc<[Item]> = self.build_items(&nav).into();
-        self.items_cache = Some((nav, items.clone()));
+        let items: Arc<[Item]> = self.build_items(nav).into();
+        self.items_cache[1] = self.items_cache[0].take();
+        self.items_cache[0] = Some((nav.clone(), items.clone()));
         items
     }
 
@@ -1961,11 +1979,23 @@ impl App {
     pub fn tick(&mut self) -> bool {
         let status = self.engine.status();
         let mut changed = self.status != status;
-        if self.screen == Screen::Visualizer && self.visual_view == crate::ui::visualizer::View::Spectrogram {
-            changed |= self.spectrogram.update(status.path.as_deref());
-        } else if self.spectrogram.has_track() {
-            self.spectrogram = Default::default();
-        }
+        let spectrogram =
+            self.screen == Screen::Visualizer && self.visual_view == crate::ui::visualizer::View::Spectrogram;
+        let waveform = self.screen == Screen::Main
+            && self.waveform_visible
+            && self.settings.appearance.layout == LayoutStyle::WaveformDeck;
+        changed |= self
+            .spectrogram
+            .update(status.path.as_deref().filter(|_| spectrogram), || {
+                crate::visual::analyze_track
+            });
+        let data_dir = &self.paths.data_dir;
+        changed |= self.waveform.update(status.path.as_deref().filter(|_| waveform), || {
+            let cache = data_dir.join("waveforms.bin");
+            move |path: &Path, cancel: &std::sync::atomic::AtomicBool| {
+                crate::visual::waveform_cache::analyze(&cache, path, cancel)
+            }
+        });
         changed |= self.diagnostics.tick(self.screen == Screen::Diagnostics);
         self.status = status;
         let position = self.engine.position();
@@ -2252,9 +2282,37 @@ impl App {
     // ------------------------------------------------------------------ оформление, клавиши, сброс
 
     pub fn cycle_layout(&mut self) {
-        self.settings.appearance.layout = self.settings.appearance.layout.next();
-        self.needs_clear = true;
+        self.set_layout(self.settings.appearance.layout.next());
         self.save_settings();
+    }
+
+    pub fn set_layout(&mut self, layout: LayoutStyle) {
+        self.settings.appearance.layout = layout;
+        self.needs_clear = true;
+        if layout == LayoutStyle::AlbumBrowser
+            && !matches!(self.level().nav, Nav::Albums { .. } | Nav::AlbumTracks { .. })
+        {
+            self.push_nav(Nav::Albums { artist: None });
+            self.narrow_tab = NarrowTab::Library;
+        }
+    }
+
+    pub fn next_queued_title(&self) -> Option<String> {
+        let path = self.queue.get(self.planned_next?)?;
+        Some(self.track(path).map_or_else(
+            || path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            |track| track.title.clone(),
+        ))
+    }
+
+    pub fn seek_duration(&self) -> Option<f64> {
+        self.status.duration.filter(|d| d.is_finite() && *d > 0.0).or_else(|| {
+            self.waveform
+                .result_for(self.status.path.as_deref())?
+                .as_ref()
+                .ok()
+                .map(|wave| wave.duration)
+        })
     }
 
     pub fn save_keymap(&mut self) {

@@ -10,6 +10,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
+pub mod waveform_cache;
+
 pub const FFT_SIZE: usize = 4096;
 const FLOOR_DB: f32 = -72.0;
 
@@ -160,15 +162,25 @@ pub struct Spectrogram {
     pub duration: f64,
 }
 
-#[derive(Default)]
-pub struct TrackSpectrogram {
+pub struct TrackAnalysis<T> {
     path: Option<PathBuf>,
     cancel: Option<Arc<AtomicBool>>,
-    pending: Option<Receiver<anyhow::Result<Spectrogram>>>,
-    pub result: Option<anyhow::Result<Spectrogram>>,
+    pending: Option<Receiver<anyhow::Result<T>>>,
+    pub result: Option<anyhow::Result<T>>,
 }
 
-impl Drop for TrackSpectrogram {
+impl<T> Default for TrackAnalysis<T> {
+    fn default() -> Self {
+        Self {
+            path: None,
+            cancel: None,
+            pending: None,
+            result: None,
+        }
+    }
+}
+
+impl<T> Drop for TrackAnalysis<T> {
     fn drop(&mut self) {
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
@@ -176,12 +188,17 @@ impl Drop for TrackSpectrogram {
     }
 }
 
-impl TrackSpectrogram {
-    pub fn has_track(&self) -> bool {
-        self.path.is_some()
+impl<T: Send + 'static> TrackAnalysis<T> {
+    pub fn result_for(&self, track: Option<&Path>) -> Option<&anyhow::Result<T>> {
+        (self.path.as_deref() == track)
+            .then_some(self.result.as_ref())
+            .flatten()
     }
 
-    pub fn update(&mut self, track: Option<&Path>) -> bool {
+    pub fn update<F>(&mut self, track: Option<&Path>, prepare: impl FnOnce() -> F) -> bool
+    where
+        F: FnOnce(&Path, &AtomicBool) -> anyhow::Result<T> + Send + 'static,
+    {
         if self.path.as_deref() != track {
             *self = Self::default();
             if let Some(path) = track {
@@ -190,10 +207,11 @@ impl TrackSpectrogram {
                 let (tx, rx) = sync_channel(1);
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.cancel = Some(cancel.clone());
+                let analyze = prepare();
                 match std::thread::Builder::new()
-                    .name("xx-spectrogram".into())
+                    .name("xx-track-analysis".into())
                     .spawn(move || {
-                        let _ = tx.send(analyze_track(&path, &cancel));
+                        let _ = tx.send(analyze(&path, &cancel));
                     }) {
                     Ok(_) => self.pending = Some(rx),
                     Err(err) => self.result = Some(Err(err.into())),
@@ -214,7 +232,7 @@ impl TrackSpectrogram {
     }
 }
 
-fn analyze_track(path: &Path, cancel: &AtomicBool) -> anyhow::Result<Spectrogram> {
+pub fn analyze_track(path: &Path, cancel: &AtomicBool) -> anyhow::Result<Spectrogram> {
     let mut decoder = crate::audio::decoder::Decoder::open(path)?;
     let rate = decoder.info.sample_rate;
     let channels = decoder.info.channels;
@@ -247,6 +265,64 @@ fn analyze_track(path: &Path, cancel: &AtomicBool) -> anyhow::Result<Spectrogram
         columns.push(analyzer.compute(rate, SPECTROGRAM_BANDS));
     }
     Ok(Spectrogram { columns, duration })
+}
+
+const WAVEFORM_BINS: usize = 512;
+
+pub struct TrackWaveform {
+    /// Square-root scaled heights in the same range used by the terminal renderer.
+    pub peaks: Vec<u8>,
+    pub duration: f64,
+}
+
+fn analyze_waveform(path: &Path, cancel: &AtomicBool) -> anyhow::Result<TrackWaveform> {
+    let mut decoder = crate::audio::decoder::Decoder::open(path)?;
+    let rate = decoder.info.sample_rate;
+    let channels = decoder.info.channels;
+    anyhow::ensure!(rate > 0 && channels > 0, "Invalid audio format");
+    let length = decoder.info.duration_secs.filter(|d| d.is_finite() && *d > 0.0);
+    let mut bin_frames = length
+        .map_or(u64::from(rate), |d| {
+            ((d * f64::from(rate)) / WAVEFORM_BINS as f64).ceil() as u64
+        })
+        .max(1);
+    let mut peaks = Vec::<f32>::with_capacity(WAVEFORM_BINS);
+    let mut position = 0_u64;
+    loop {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Analysis canceled");
+        let Some(block) = decoder.next_block()? else { break };
+        let mut frames = block.chunks_exact(channels).len();
+        let mut offset = 0;
+        while frames > 0 {
+            let mut bin = (position / bin_frames) as usize;
+            if bin == WAVEFORM_BINS {
+                for i in 0..WAVEFORM_BINS / 2 {
+                    peaks[i] = peaks[i * 2].max(peaks[i * 2 + 1]);
+                }
+                peaks.truncate(WAVEFORM_BINS / 2);
+                bin_frames *= 2;
+                bin /= 2;
+            }
+            if bin == peaks.len() {
+                peaks.push(0.0);
+            }
+            let count = frames.min((bin_frames - position % bin_frames) as usize);
+            let end = offset + count * channels;
+            let peak = block[offset..end].iter().fold(0.0_f32, |p, &s| p.max(s.abs()));
+            peaks[bin] = peaks[bin].max(peak.min(1.0));
+            position += count as u64;
+            frames -= count;
+            offset = end;
+        }
+    }
+    anyhow::ensure!(!peaks.is_empty(), "No audio samples");
+    Ok(TrackWaveform {
+        peaks: peaks
+            .into_iter()
+            .map(|peak| (peak.sqrt() * 255.0).round() as u8)
+            .collect(),
+        duration: length.unwrap_or(position as f64 / f64::from(rate)),
+    })
 }
 
 /// Деморежим: декоративная анимация без файла и без звука.

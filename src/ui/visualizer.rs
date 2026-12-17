@@ -3,7 +3,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::widgets::Paragraph;
 
-use super::draw::{block, draw_transport, spectrum, truncate};
+use super::draw::{block, draw_transport, spectrum};
 use super::theme::th;
 use crate::app::{App, fmt_time};
 
@@ -108,57 +108,4 @@ fn spectrogram(f: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(label).style(Style::default().fg(t.dim)),
         Rect::new(area.x, area.y + h as u16, area.width, 1),
     );
-}
-
-pub fn cassette(f: &mut Frame, app: &mut App, area: Rect) -> bool {
-    let t = th();
-    let cabinet = block(app.t("layout_cassette"));
-    let inner = cabinet.inner(area);
-    f.render_widget(cabinet, area);
-    let track = app.current_track();
-    let title = track
-        .map(|track| format!("{} — {}", track.artist, track.title))
-        .unwrap_or_else(|| app.t("nothing_playing").to_string());
-    if inner.height < 9 || inner.width < 22 {
-        f.render_widget(Paragraph::new(truncate(&title, inner.width as usize)), inner);
-        return track.is_some() && !inner.is_empty();
-    }
-    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(7), Constraint::Min(1)]).split(inner);
-    f.render_widget(
-        Paragraph::new(truncate(&title, inner.width as usize))
-            .centered()
-            .style(Style::default().fg(t.accent).bold()),
-        rows[0],
-    );
-    let pos = app.engine.position();
-    let progress = app
-        .status
-        .duration
-        .filter(|&d| d > 0.0)
-        .map_or(0.0, |d| (pos / d).clamp(0.0, 1.0));
-    let phase = if app.settings.visual.reduce_motion {
-        0
-    } else {
-        (pos * 8.0) as usize % 4
-    };
-    let spokes = ["│", "╱", "─", "╲"];
-    let l = spokes[phase];
-    let r = spokes[(phase + 1) % spokes.len()];
-    let tape = format!(
-        "{}{}",
-        "━".repeat((progress * 15.0).round() as usize),
-        "─".repeat(15 - (progress * 15.0).round() as usize)
-    );
-    let face = format!(
-        "╭───────────────────╮\n│  ╭─┬─╮     ╭─┬─╮  │\n│  ├─{l}─┤━━━━━├─{r}─┤  │\n│  ╰─┴─╯     ╰─┴─╯  │\n│  {tape}  │\n╰─●───── TYPE I ──●─╯"
-    );
-    f.render_widget(
-        Paragraph::new(face)
-            .centered()
-            .style(Style::default().fg(t.accent).bg(t.panel)),
-        rows[1],
-    );
-    let visible = track.is_some();
-    spectrum(f, app, rows[2]);
-    visible
 }

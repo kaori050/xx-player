@@ -218,11 +218,19 @@ impl ColorScheme {
 pub enum LayoutStyle {
     Vinyl,
     #[default]
-    #[serde(alias = "cd_player", alias = "studio", alias = "crt", alias = "album_sleeve")]
+    #[serde(
+        alias = "cd_player",
+        alias = "studio",
+        alias = "crt",
+        alias = "album_sleeve",
+        alias = "cassette"
+    )]
     Hifi,
     Minimal,
-    Cassette,
     LyricsFocus,
+    QueueFocus,
+    AlbumBrowser,
+    WaveformDeck,
 }
 
 impl LayoutStyle {
@@ -230,8 +238,10 @@ impl LayoutStyle {
         Self::Vinyl,
         Self::Hifi,
         Self::Minimal,
-        Self::Cassette,
         Self::LyricsFocus,
+        Self::QueueFocus,
+        Self::AlbumBrowser,
+        Self::WaveformDeck,
     ];
 
     pub fn label_key(self) -> &'static str {
@@ -239,8 +249,10 @@ impl LayoutStyle {
             Self::Vinyl => "layout_vinyl",
             Self::Hifi => "layout_hifi",
             Self::Minimal => "layout_minimal",
-            Self::Cassette => "layout_cassette",
             Self::LyricsFocus => "layout_lyrics_focus",
+            Self::QueueFocus => "layout_queue_focus",
+            Self::AlbumBrowser => "layout_album_browser",
+            Self::WaveformDeck => "layout_waveform_deck",
         }
     }
 
@@ -711,7 +723,7 @@ mod tests {
 
     #[test]
     fn retired_layout_names_load_as_hi_fi() {
-        for layout in ["cd_player", "studio", "crt", "album_sleeve"] {
+        for layout in ["cd_player", "studio", "crt", "album_sleeve", "cassette"] {
             let text = format!("[appearance]\nlayout = '{layout}'\ncolor = 'pink'");
             let (settings, warning) = Settings::parse_salvage(&text);
             assert!(warning.is_none(), "{layout}: {warning:?}");

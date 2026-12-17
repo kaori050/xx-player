@@ -326,8 +326,15 @@ Press `O` to cycle through the same options. In a narrow window, the layout appe
 | 90s Hi-Fi (default) | Segmented clock and stereo meters |
 | Vinyl | Spinning record and track details |
 | Minimal | Static cover and a short track caption |
-| Cassette Deck | Turning reels and tape progress |
 | Lyrics Focus | Synced lyrics in the main player while you browse |
+| Queue Focus | Library and editable queue side by side. Use `Tab` to switch focus in a wide terminal. |
+| Album Browser | Browse album tabs and their tracklists. Use `←` and `→` or click a tab. |
+| Waveform Deck | Peak waveform of the current track and the next queue entry. Click or drag on the waveform to seek. |
+
+Waveform Deck analyzes the track in the background while its waveform is visible. It reuses the saved
+waveform on later opens. The disk cache occupies at most about 273 KiB. In a narrow window, open **Info**
+to show the waveform.
+
 The eleven palettes are Cyan (default), Green, Black, Pink, Red, Purple, Electric blue, Mint, Amber,
 Tangerine, and Lime. You can also change the language, startup mode, and vinyl animation.
 

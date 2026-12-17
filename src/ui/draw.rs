@@ -15,7 +15,7 @@ use ratatui::widgets::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, NarrowTab, Nav, Screen, fmt_time};
+use crate::app::{App, Level, NarrowTab, Nav, Screen, fmt_time};
 use crate::audio::PlayState;
 use crate::audio::eq::{self, BAND_COUNT, BAND_HZ, GAIN_MAX_DB};
 use crate::config::{
@@ -85,6 +85,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.mouse.clear();
+    app.waveform_visible = false;
     let area = f.area();
     let t = Theme::new(app.settings.appearance.color, app.truecolor);
     theme::set(t);
@@ -171,11 +172,23 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
         );
         match app.narrow_tab {
             NarrowTab::Info => draw_info(f, app, parts[1]),
+            NarrowTab::Library if super::layouts::album_nav(app) => {
+                super::layouts::albums(f, app, parts[1]);
+                false
+            }
             _ => {
                 draw_library(f, app, parts[1]);
                 false
             }
         }
+    } else if app.settings.appearance.layout == LayoutStyle::QueueFocus {
+        super::layouts::queue(f, app, rows[0]);
+        false
+    } else if super::layouts::album_nav(app) {
+        super::layouts::albums(f, app, rows[0]);
+        false
+    } else if app.settings.appearance.layout == LayoutStyle::WaveformDeck && rows[0].height >= 9 {
+        super::layouts::deck(f, app, rows[0])
     } else {
         let cols = Layout::horizontal([Constraint::Percentage(56), Constraint::Percentage(44)]).split(rows[0]);
         draw_library(f, app, cols[0]);
@@ -193,26 +206,44 @@ fn filter_label(app: &App) -> &'static str {
     }
 }
 
-fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
-    let crumbs: Vec<String> = app.levels.iter().map(|l| app.nav_title(&l.nav)).collect();
+pub(super) fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
+    let level = app.level().clone();
+    draw_navigation(f, app, area, &level, app.levels.len(), true);
+}
+
+pub(super) fn draw_navigation(f: &mut Frame, app: &mut App, area: Rect, level: &Level, depth: usize, active: bool) {
+    let crumbs: Vec<String> = app.levels.iter().take(depth).map(|l| app.nav_title(&l.nav)).collect();
+    let heading = if depth == 0 || matches!(level.nav, Nav::Queue | Nav::AlbumTracks { .. }) {
+        app.nav_title(&level.nav)
+    } else {
+        crumbs.join(" › ")
+    };
     let title = format!(
         "{} · {}",
-        truncate(&crumbs.join(" › "), area.width.saturating_sub(16) as usize),
-        filter_label(app)
+        truncate(&heading, area.width.saturating_sub(16) as usize),
+        if level.nav == Nav::Queue {
+            app.queue.len().to_string()
+        } else {
+            filter_label(app).into()
+        }
     );
-    let items = app.items();
-    let panel = if app.level().nav == Nav::Queue {
+    let items = app.items_for(&level.nav);
+    let panel = if level.nav == Nav::Queue {
         Panel::Queue
+    } else if !active && matches!(level.nav, Nav::AlbumTracks { .. }) {
+        Panel::AlbumTracks
     } else {
         Panel::Library
     };
     let destination = (panel == Panel::Queue).then(|| app.mouse.queue_destination()).flatten();
-    let sel = app.level().sel.min(items.len().saturating_sub(1));
+    let sel = level.sel.min(items.len().saturating_sub(1));
     let rows = area.height.saturating_sub(2) as usize;
     let first = app.mouse.first(panel, sel, items.len(), rows);
     let inner_w = area.width.saturating_sub(4) as usize;
     let list_items: Vec<ListItem> = if items.is_empty() {
-        let msg = if app.tracks.is_empty() && app.roots.is_empty() {
+        let msg = if panel == Panel::Queue {
+            app.t("empty_list")
+        } else if app.tracks.is_empty() && app.roots.is_empty() {
             app.t("empty_library_hint")
         } else if app.tracks.is_empty() && app.scanning() {
             app.t("scanning_hint")
@@ -262,6 +293,7 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
                 let pad = inner_w.saturating_sub(label.width() + dw);
                 let playing = match &it.kind {
                     crate::app::ItemKind::Track(p) => app.status.path.as_ref() == Some(p),
+                    crate::app::ItemKind::QueueEntry(i) => app.current == Some(*i),
                     _ => false,
                 };
                 let style = if playing {
@@ -279,7 +311,7 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
             .collect()
     };
     let mut list_items = list_items;
-    if app.tracks.is_empty() && !items.is_empty() && app.levels.len() == 1 {
+    if app.tracks.is_empty() && !items.is_empty() && level.nav == Nav::Home {
         // Подсказка под пунктами меню; выделить её нельзя (move_sel ограничен числом пунктов).
         let hint = if app.roots.is_empty() {
             app.t("empty_library_hint")
@@ -294,14 +326,14 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
             Style::default().fg(th().warn),
         ))));
     }
-    let mut state = ListState::default().with_selected(Some(sel - first));
+    let mut state = ListState::default().with_selected(active.then_some(sel - first));
     let list = List::new(list_items)
         .block(block(&title))
         .highlight_style(th().sel())
         .highlight_symbol("› ");
     f.render_stateful_widget(list, area, &mut state);
     app.mouse.rows(panel, inside(area), first + state.offset(), items.len());
-    if app.levels.len() > 1 {
+    if active && depth > 1 {
         app.mouse.add(Rect::new(area.x, area.y, area.width, 1), Target::Back);
     }
 }
@@ -396,8 +428,13 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect) -> bool {
         LayoutStyle::Vinyl => draw_info_vinyl(f, app, area),
         LayoutStyle::Hifi => draw_info_hifi(f, app, area),
         LayoutStyle::Minimal => draw_info_minimal(f, app, area),
-        LayoutStyle::Cassette => super::visualizer::cassette(f, app, area),
         LayoutStyle::LyricsFocus => draw_lyrics_focus(f, app, area),
+        LayoutStyle::QueueFocus => draw_info_minimal(f, app, area),
+        LayoutStyle::AlbumBrowser => {
+            super::layouts::albums(f, app, area);
+            false
+        }
+        LayoutStyle::WaveformDeck => super::layouts::waveform(f, app, area),
     }
 }
 
@@ -1055,11 +1092,7 @@ fn draw_progress(f: &mut Frame, app: &mut App, area: Rect) {
     if area.is_empty() {
         return;
     }
-    let dur = app
-        .status
-        .duration
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .unwrap_or_default();
+    let dur = app.seek_duration().unwrap_or_default();
     let preview = app.mouse.seek_preview(app.status.path.as_deref());
     let pos = preview.map_or_else(|| app.engine.position(), |ratio| dur * ratio);
     let ratio = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
