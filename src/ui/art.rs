@@ -1,10 +1,10 @@
-//! Изображения в терминале: обложка и винил.
-//! Бэкенды: графические протоколы ratatui-image (Kitty/Sixel/iTerm2, определяются запросом
-//! к терминалу), собственные полублоки, текст-арт, выключено.
-//! Винил: ограниченное число кадров готовится в фоне (круглая маска, ободок с бороздками,
-//! этикетка, вращающаяся обложка); память кадров ограничена `VINYL_MEM_CAP`.
-//! Sixel/iTerm2 перерисовывают картинку целиком и мерцают — там в режиме «Авто» обложка
-//! статична, а этикетка вращается TUI-символами.
+//! Terminal images: cover art and vinyl.
+//! Backends: ratatui-image graphics protocols (Kitty/Sixel/iTerm2, detected by querying
+//! the terminal), custom half-blocks, text art, or disabled.
+//! Vinyl: prepare a bounded number of frames in the background (circular mask, grooved rim,
+//! label, rotating cover); frame memory is limited by `VINYL_MEM_CAP`.
+//! Sixel/iTerm2 redraw the entire image and flicker; in Auto mode the cover
+//! stays static and the label rotates using TUI characters.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,15 +25,15 @@ use ratatui_image::{Image, Resize};
 use crate::config::{ImageMode, VinylMotion};
 use crate::ui::theme::Theme;
 
-/// Лимит памяти на кадры винила (RGBA + закодированные протоколы).
+/// Memory limit for vinyl frames (RGBA + encoded protocols).
 pub const VINYL_MEM_CAP: usize = 32 * 1024 * 1024;
 pub const VINYL_MAX_FRAMES: usize = 36;
 pub const VINYL_MIN_FRAMES: usize = 8;
-/// Максимальная сторона кадра в пикселях.
+/// Maximum frame side length in pixels.
 pub const VINYL_MAX_PX: u32 = 420;
-/// 33⅓ об/мин.
+/// 33⅓ RPM.
 pub const VINYL_REV_SECS: f32 = 1.8;
-/// Длительность перехода при смене обложки и число ступеней (квантование).
+/// Cover transition duration and number of steps (quantization).
 pub const FADE: Duration = Duration::from_millis(480);
 pub const FADE_STEPS: u32 = 6;
 
@@ -57,13 +57,13 @@ impl Backend {
             Backend::Off => tr(lang, "off"),
         }
     }
-    /// Перерисовка мерцает (картинка передаётся заново при каждом изменении).
+    /// Redrawing flickers because the image is sent again on each change.
     pub fn flickers(self) -> bool {
         matches!(self, Backend::Graphics(ProtocolType::Sixel | ProtocolType::Iterm2))
     }
 }
 
-/// Выбор бэкенда: ручная настройка или результат определения.
+/// Select backend from the manual setting or detection result.
 pub fn choose_backend(mode: ImageMode, detected: Option<ProtocolType>) -> Backend {
     match mode {
         ImageMode::Off => Backend::Off,
@@ -79,7 +79,7 @@ pub fn choose_backend(mode: ImageMode, detected: Option<ProtocolType>) -> Backen
     }
 }
 
-/// Вращать кадрами или статично (с TUI-этикеткой).
+/// Rotate using image frames or use a static image with a TUI label.
 pub fn vinyl_animated(motion: VinylMotion, backend: Backend, reduce_motion: bool) -> bool {
     if reduce_motion || backend == Backend::Off {
         return false;
@@ -91,7 +91,7 @@ pub fn vinyl_animated(motion: VinylMotion, backend: Backend, reduce_motion: bool
     }
 }
 
-// ------------------------------------------------------------------ генерация кадров
+// ------------------------------------------------------------------ frame generation
 
 fn smooth(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -120,7 +120,7 @@ fn sample(img: &RgbaImage, u: f32, v: f32) -> [f32; 3] {
     mix(mix(p(x0, y0), p(x1, y0), fx), mix(p(x0, y1), p(x1, y1), fx), fy)
 }
 
-/// Один кадр пластинки: угол `angle` (рад), сторона `side` пикселей.
+/// One record frame: angle `angle` (rad), side length `side` pixels.
 pub fn vinyl_frame(
     cover: Option<&RgbaImage>,
     side: u32,
@@ -142,17 +142,17 @@ pub fn vinyl_frame(
         for x in 0..s {
             let (dx, dy) = (x as f32 - c, y as f32 - c);
             let r = (dx * dx + dy * dy).sqrt();
-            // Повёрнутые координаты (вращение вокруг центра).
+            // Rotated coordinates (rotation around the center).
             let (rx, ry) = (dx * cos + dy * sin, -dx * sin + dy * cos);
-            // Бороздки: тёмная база, концентрические кольца и неподвижный блик.
+            // Grooves: dark base, concentric rings, and a stationary highlight.
             let groove = 0.5 + 0.5 * (r * 1.9).sin();
             let sheen = (dy.atan2(dx) * 2.0).cos().max(0.0).powi(6) * 26.0;
             let base = 16.0 + groove * 9.0 + sheen;
             let mut col = [base, base, base + 2.0];
-            // Ободок.
+            // Rim.
             let rim = smooth(r_out - 3.0, r_out - 1.5, r);
             col = mix(col, [58.0, 58.0, 62.0], rim);
-            // Обложка (вращается).
+            // Cover (rotating).
             if r < r_cover + 1.0 {
                 let inner = match cover {
                     Some(cv) => sample(cv, rx / (r_cover * 2.0) + 0.5, ry / (r_cover * 2.0) + 0.5),
@@ -160,7 +160,7 @@ pub fn vinyl_frame(
                 };
                 col = mix(inner, col, smooth(r_cover - 1.0, r_cover + 1.0, r));
             }
-            // Этикетка с меткой (чтобы вращение было видно и без обложки).
+            // Label with a marker so rotation is visible even without cover art.
             if r < r_label + 1.0 {
                 let mark = if rx > 0.0 && ry.abs() < r_label * 0.18 {
                     0.55
@@ -170,7 +170,7 @@ pub fn vinyl_frame(
                 let lab = mix(acc, [250.0, 250.0, 250.0], mark);
                 col = mix(lab, col, smooth(r_label - 1.0, r_label + 1.0, r));
             }
-            // Отверстие и всё вне диска — фон.
+            // Use the background for the hole and everything outside the disc.
             let hole = 1.0 - smooth(r_hole - 0.5, r_hole + 0.5, r);
             col = mix(col, bgc, hole);
             col = mix(col, bgc, smooth(r_out - 0.5, r_out + 0.5, r));
@@ -180,7 +180,7 @@ pub fn vinyl_frame(
     img
 }
 
-/// Число кадров, укладывающееся в лимит памяти.
+/// Number of frames that fit the memory limit.
 pub fn frame_budget(side: u32, encoded: bool) -> usize {
     let per = side as usize * side as usize * 4 * if encoded { 14 } else { 10 } / 10;
     (VINYL_MEM_CAP / per.max(1)).clamp(VINYL_MIN_FRAMES, VINYL_MAX_FRAMES)
@@ -193,7 +193,7 @@ pub struct VinylJob {
     pub frames: usize,
     pub bg: (u8, u8, u8),
     pub accent: (u8, u8, u8),
-    /// Для графических протоколов: кодировать кадры в фоне под размер в ячейках.
+    /// For graphics protocols, encode frames in the background for the cell dimensions.
     pub picker: Option<(Picker, Size)>,
 }
 
@@ -275,12 +275,12 @@ impl VinylWorker {
     }
 }
 
-// ------------------------------------------------------------------ виджеты
+// ------------------------------------------------------------------ widgets
 
-/// Полублоки: квадратная картинка в `area` с учётом пропорций ячейки (1:2).
+/// Half-blocks: fit a square image in `area` accounting for the 1:2 cell aspect ratio.
 pub struct HalfBlocks<'a> {
     pub img: &'a RgbaImage,
-    /// 0..1 — доля непрозрачности при переходе (смешивание с фоном).
+    /// 0..1 opacity during the transition (blend with the background).
     pub alpha: f32,
     pub bg: (u8, u8, u8),
 }
@@ -325,7 +325,7 @@ impl Widget for HalfBlocks<'_> {
 
 const RAMP: &[u8] = b" .:-=+*#%@";
 
-/// Текст-арт: яркость → символ; цвет пикселя (truecolor) или акцент.
+/// Text art: brightness maps to a character; use pixel color (truecolor) or the accent.
 pub struct TextArt<'a> {
     pub img: &'a RgbaImage,
     pub alpha: f32,
@@ -352,7 +352,7 @@ impl Widget for TextArt<'_> {
                     ((cy as u32 * 2 + 1) * ih / (r.height as u32 * 2)).min(ih - 1),
                 );
                 let l = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
-                // Символ отражает контраст с фоном, переход уменьшает «плотность».
+                // The character reflects contrast with the background; the transition reduces density.
                 let k = ((l - lbg).abs() / 255.0 * self.alpha * (RAMP.len() - 1) as f32).round() as usize;
                 let ch = RAMP[k.min(RAMP.len() - 1)] as char;
                 let fg = if self.theme.truecolor {
@@ -368,7 +368,7 @@ impl Widget for TextArt<'_> {
     }
 }
 
-/// Квантованная доля перехода (0..1), `None` — переход закончен.
+/// Quantized transition fraction (0..1); `None` means the transition has finished.
 pub fn fade_alpha(started: Instant, reduce_motion: bool) -> Option<f32> {
     if reduce_motion {
         return None;
@@ -382,10 +382,10 @@ pub fn fade_alpha(started: Instant, reduce_motion: bool) -> Option<f32> {
     }
 }
 
-/// Символы вращающейся этикетки для статичного режима.
+/// Rotating label characters for static mode.
 pub const LABEL_SPIN: [&str; 4] = ["◴", "◷", "◶", "◵"];
 
-// ------------------------------------------------------------------ состояние
+// ------------------------------------------------------------------ state
 
 struct StaticProto {
     id: u64,
@@ -400,7 +400,7 @@ struct VinylCache {
 }
 
 pub struct Art {
-    /// Результат запроса к терминалу (None — тесты/неизвестно → полублоки).
+    /// Terminal query result (None for tests or unknown capability, falling back to half-blocks).
     pub picker: Option<Picker>,
     pub cover: Option<Arc<RgbaImage>>,
     pub cover_id: u64,
@@ -409,7 +409,7 @@ pub struct Art {
     vinyl: Option<VinylCache>,
     worker: Option<VinylWorker>,
     vinyl_job: u64,
-    /// Фаза вращения 0..1.
+    /// Rotation phase from 0 to 1.
     pub phase: f32,
     last_tick: Instant,
 }
@@ -436,7 +436,7 @@ impl Art {
         }
     }
 
-    /// Запрос возможностей терминала (после входа в альтернативный экран, до чтения событий).
+    /// Query terminal capabilities (after entering the alternate screen, before reading events).
     pub fn detect() -> Option<Picker> {
         if std::env::var("XX_PLAYER_NO_GRAPHICS_QUERY").is_ok() {
             return None;
@@ -464,7 +464,7 @@ impl Art {
         self.vinyl = None;
     }
 
-    /// Сбросить закодированные изображения (смена экрана, размера, режима).
+    /// Invalidate encoded images after a screen, size, or mode change.
     pub fn invalidate(&mut self) {
         self.static_proto = None;
         self.vinyl = None;
@@ -503,7 +503,7 @@ impl Art {
         pk
     }
 
-    /// Прямоугольник в ячейках, в который вписывается квадрат (с учётом размера шрифта).
+    /// Cell rectangle that fits a square accounting for font size.
     fn graphic_cells(&self, area: Rect) -> Rect {
         let fs = self.picker.as_ref().map(|p| p.font_size()).unwrap_or((10, 20).into());
         let (fw, fh) = (fs.width.max(1) as u32, fs.height.max(1) as u32);
@@ -518,7 +518,7 @@ impl Art {
         }
     }
 
-    /// Статичная квадратная обложка (без рамки).
+    /// Static square cover without a border.
     pub fn render_cover(
         &mut self,
         f: &mut Frame,
@@ -556,7 +556,7 @@ impl Art {
             ),
             Backend::Graphics(p) => {
                 if let Some(a) = fade {
-                    // Переход рисуется полублоками, затем выводится графика.
+                    // Render the transition with half-blocks, then display graphics.
                     f.render_widget(
                         HalfBlocks {
                             img: &img,
@@ -602,7 +602,7 @@ impl Art {
         }
     }
 
-    /// Продвинуть вращение (только когда экран виден и идёт воспроизведение).
+    /// Advance rotation only when the screen is visible and music is playing.
     pub fn advance(&mut self, playing: bool) {
         let dt = self.last_tick.elapsed().as_secs_f32().min(0.25);
         self.last_tick = Instant::now();
@@ -611,7 +611,7 @@ impl Art {
         }
     }
 
-    /// Пластинка. Возвращает true, если нужен следующий кадр.
+    /// Record rendering. Returns true if another frame is needed.
     #[allow(clippy::too_many_arguments)]
     pub fn render_vinyl(
         &mut self,
@@ -634,7 +634,7 @@ impl Art {
             draw_placeholder(f, area, theme, label);
             return false;
         }
-        // Статичный режим (мерцающие терминалы, reduce motion, «Статично»): кадр 0 + TUI-этикетка.
+        // Static mode (flickering terminals, reduce motion, or Static): frame 0 plus the TUI label.
         let (img_area, label_row) = if animated {
             (area, None)
         } else {
@@ -734,7 +734,7 @@ impl Art {
             _ => false,
         };
         if !drawn {
-            // Пока кадры готовятся (или идёт переход) — обложка/плейсхолдер полублоками.
+            // While frames are being prepared or a transition is active, use a half-block cover or placeholder.
             let still = vinyl_frame(
                 self.cover.as_deref(),
                 (square_cells(img_area).width as u32).max(8),
@@ -809,17 +809,17 @@ mod tests {
         });
         let bg = (7, 19, 31);
         let f0 = vinyl_frame(Some(&cover), 101, 0.0, bg, (0, 207, 255));
-        // Углы — фон (круглая маска), центр — отверстие цвета фона.
+        // Corners use the background (circular mask); the center hole also uses the background color.
         assert_eq!(f0.get_pixel(0, 0).0[..3], [7, 19, 31]);
         assert_eq!(f0.get_pixel(50, 50).0[..3], [7, 19, 31]);
-        // Слева от центра — красная половина обложки, справа — синяя.
+        // The left half of the cover is red and the right half is blue.
         assert!(f0.get_pixel(30, 50)[0] > 200);
         assert!(f0.get_pixel(70, 50)[2] > 200);
-        // Поворот на 180° меняет стороны местами (вращение вокруг центра).
+        // A 180° rotation swaps the sides around the center.
         let f180 = vinyl_frame(Some(&cover), 101, std::f32::consts::PI, bg, (0, 207, 255));
         assert!(f180.get_pixel(30, 50)[2] > 200);
         assert!(f180.get_pixel(70, 50)[0] > 200);
-        // Симметрия маски: диск центрирован.
+        // Mask symmetry: the disc is centered.
         assert_eq!(f0.get_pixel(1, 50).0, f0.get_pixel(99, 50).0);
     }
 

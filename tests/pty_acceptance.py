@@ -1,16 +1,16 @@
-"""Приёмка релизного бинарника в псевдотерминале (Linux/macOS; без графических протоколов).
+"""Release binary acceptance tests in a pseudoterminal (Linux/macOS, without graphics protocols).
 
-Запуск:
+Run:
     cargo build --release
     ./target/release/xx-player --gen-test-media /tmp/xx/media
     python3 tests/pty_acceptance.py /tmp/xx ./target/release/xx-player /tmp/xx/media
 
-Нужен ffmpeg (60-секундный FLAC с PICTURE); прогон A играет на реальном устройстве по умолчанию.
+Requires ffmpeg (a 60-second FLAC with PICTURE); run A plays on the default physical audio device.
 
-Прогон A: первый запуск → создать папку с кириллицей → положить FLAC с обложкой и битый файл →
-F5 → поиск → воспроизведение (реальное устройство) → EQ → цвет/оформление → мини → пауза → выход.
-Прогон B: перезапуск → очередь восстановлена на паузе → демо → resize до 1×1 и обратно → выход.
-Прогон C: нет устройства (XX_PLAYER_OUTPUT=none) → ошибка → ещё пробел → выход, терминал восстановлен.
+Run A: first launch → create a folder with Cyrillic characters → add FLAC with cover art and a damaged file →
+F5 → search → playback (physical device) → EQ → color/layout → mini mode → pause → exit.
+Run B: restart → restore the paused queue → demo → resize to 1×1 and back → exit.
+Run C: no device (XX_PLAYER_OUTPUT=none) → error → press Space again → exit, restoring the terminal.
 """
 import os, pty, sys, time, select, shutil, signal, fcntl, termios, struct, re
 CSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][0-9A-B]")
@@ -117,13 +117,13 @@ a = Run("A")
 t0 = time.time(); a.pump(3.0)
 check("A: старт без ответа на запрос графики", a.alive() and "Добро пожаловать" in a.text(),
       f"{round(time.time()-t0,1)} с")
-a.send(b"3", 0.4)                       # «Создать папку»
-a.send(b"\x15", 0.2)                    # Ctrl+U — очистить поле
+a.send(b"3", 0.4)                       # "Create a folder"
+a.send(b"\x15", 0.2)                    # Ctrl+U clears the field.
 a.send(ROOT.encode() + b"\r", 2.0)
 check("A: папка с кириллицей создана", os.path.isdir(ROOT))
 alb = os.path.join(ROOT, "Проверочный альбом")
 os.makedirs(alb, exist_ok=True)
-shutil.copy(LONG, os.path.join(alb, "01 Привет, мир.flac"))  # 60 с, PICTURE
+shutil.copy(LONG, os.path.join(alb, "01 Привет, мир.flac"))  # 60 seconds, PICTURE
 with open(os.path.join(alb, "битый.flac"), "wb") as f:
     f.write(b"fLaC\0\0garbage")
 before = open(os.path.join(alb, "01 Привет, мир.flac"), "rb").read()
@@ -133,8 +133,8 @@ check("A: F5 → скан нашёл трек", "Все треки" in a.since(m
 m = a.mark()
 a.send(b"/", 0.3); a.send("привет".encode(), 0.8)
 check("A: поиск находит трек", "Привет, мир" in a.since(m))
-a.send(b"\r", 0.6)                      # открыть найденное
-a.send(b"\r", 0.6); a.send(b"\r", 1.5)  # до трека и воспроизведение
+a.send(b"\r", 0.6)                      # open the result
+a.send(b"\r", 0.6); a.send(b"\r", 1.5)  # navigate to the track and play it
 m = a.mark()
 a.pump(1.5)
 txt = a.since(m)
@@ -149,7 +149,7 @@ m = a.mark(); a.send(b"v", 0.8)
 check("A: мини-режим", a.alive())
 a.send(b"v", 0.5)
 m = a.mark()
-a.send(b" ", 0.8)                       # пауза
+a.send(b" ", 0.8)                       # pause
 check("A: пауза", "▶" in a.since(m))
 check("A: обложка из тегов", "Обложка: из тегов" in a.text())
 code, alt, cur = a.quit()
@@ -172,7 +172,7 @@ code, alt, cur = b.quit()
 check("B: выход 0, терминал восстановлен", code == 0 and alt and cur, f"code={code}")
 open(S + "/pty5_B.out", "w").write(b.text())
 
-# ---------------------------------------------------------------- D: демо поверх восстановленной очереди
+# ---------------------------------------------------------------- D: demo over the restored queue
 d = Run("D", args=("--demo",))
 d.pump(3.0)
 check("D: демо", "ДЕМО" in d.text())

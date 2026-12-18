@@ -1,4 +1,4 @@
-//! Аудиовыход через CPAL: выбор устройства и формата, сборка потока.
+//! Audio output via CPAL: device and format selection, stream creation.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -28,24 +28,24 @@ pub enum Access {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OutputInfo {
     pub access: Access,
-    /// Число значащих битов устройства, только для проверенного целочисленного выхода.
+    /// Number of valid device bits, only for verified integer output.
     pub exact_bits: Option<u32>,
     pub device_name: String,
     pub sample_rate: u32,
     pub sample_format: String,
     pub channels: usize,
-    /// Частота исходника, если включён ресемплер.
+    /// Source sample rate when resampling is active.
     pub resampled_from: Option<u32>,
 }
 
-/// Выбор бэкенда вывода. `xx:null` — виртуальное устройство (поток по часам, любая частота, без звука):
-/// для CI и тестов без звуковой карты. `xx:none` — имитация отсутствия устройств.
-/// Переменная `XX_PLAYER_OUTPUT=null|none` задаёт то же для всего процесса; в `cargo test` по умолчанию `null`.
+/// Output backend selection. `xx:null` is a virtual device (clock-driven, any sample rate, silent):
+/// for CI and tests without a sound card. `xx:none` simulates having no devices.
+/// The `XX_PLAYER_OUTPUT=null|none` variable does the same for the entire process; `cargo test` defaults to `null`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Cpal,
     Null,
-    /// Виртуальное устройство с одной частотой (`xx:null@48000`) — проверка ресемплера.
+    /// Single-rate virtual device (`xx:null@48000`) for resampler testing.
     NullFixed(u32),
     NoDevice,
 }
@@ -73,7 +73,7 @@ pub fn backend_for(pref: Option<&str>) -> Backend {
     }
 }
 
-/// Виртуальный вывод: отдельный поток вызывает тот же callback DSP блоками по 10 мс по часам.
+/// Virtual output: a dedicated thread calls the same DSP callback in clock-driven 10 ms blocks.
 pub struct NullStream {
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -94,8 +94,8 @@ impl NullStream {
                     state.render(&mut buf);
                     next += period;
                     let now = std::time::Instant::now();
-                    // Дедлайны, а не «спать period»: при грубом таймере (Windows ~15.6 мс) поток
-                    // догоняет, и скорость остаётся 1.0; сильное отставание (>200 мс) — пересинхронизация.
+                    // Use deadlines instead of sleeping for each period: with a coarse timer (Windows ~15.6 ms),
+                    // the thread catches up and playback speed stays at 1.0; resynchronize if it falls more than 200 ms behind.
                     if next > now {
                         std::thread::sleep(next - now);
                     } else if now - next > std::time::Duration::from_millis(200) {
@@ -267,8 +267,8 @@ fn format_rank(f: SampleFormat) -> i32 {
     }
 }
 
-/// Предпочитаем родную частоту трека; иначе — конфигурация устройства по умолчанию.
-/// Возвращает конфигурацию и признак, что выход поддерживает только одну частоту.
+/// Prefer the track's native sample rate, falling back to the device's default configuration.
+/// Returns the configuration and whether output supports only one sample rate.
 pub fn choose_config(device: &Device, want_rate: u32, want_channels: usize) -> Result<(SupportedStreamConfig, bool)> {
     let ranges: Vec<_> = device
         .supported_output_configs()
@@ -343,7 +343,7 @@ fn build<T>(
 where
     T: SizedSample + FromSample<f32>,
 {
-    // Буфер для конвертации выделяется здесь, до запуска потока.
+    // Allocate the conversion buffer here, before starting the stream.
     let mut tmp = vec![0.0f32; state.scratch.len()];
     let err_shared = shared.clone();
     device

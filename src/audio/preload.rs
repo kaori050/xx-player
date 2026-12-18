@@ -1,5 +1,5 @@
-//! Один фоновый декодер готовит начало следующего трека. У каждого запроса свой
-//! канал ответа: при смене очереди результат старого запроса больше не попадёт в вывод.
+//! A single background decoder prepares the beginning of the next track. Each request has
+//! its own response channel, so changing the queue discards stale results.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,7 +23,7 @@ impl Target {
         if let Some(valid) = self.exact_bits {
             return self.rate == rate && self.channels == channels && bits.is_some_and(|b| b <= valid);
         }
-        // После отката в Shared заново проверяем Exclusive при смене формата.
+        // After falling back to Shared, check Exclusive again when the format changes.
         if let Some(ch) = self.exclusive_channels {
             return self.source_rate == rate && ch == channels.clamp(2, 8);
         }
@@ -46,7 +46,7 @@ impl Prepared {
         let channels = decoder.info.channels;
         let bits = target.exact_bits.map(|_| decoder.require_exact_pcm()).transpose()?;
         let compatible = target.compatible(rate, channels, bits);
-        // При смене устройства оставляем PCM в формате файла до выбора нового выхода.
+        // On a device change, keep PCM in the file's format until choosing the new output.
         let out_channels = if compatible { target.channels } else { channels };
         let mut samples = Vec::new();
         let wanted = rate as usize / 2 * out_channels;
@@ -94,7 +94,7 @@ impl Preloader {
             .spawn(move || {
                 while let Ok(job) = jobs.recv() {
                     let job = jobs.try_iter().last().unwrap_or(job);
-                    // Ошибку открытия покажет обычный Load, если этот трек всё ещё следующий.
+                    // The normal Load command will report opening errors if this track is still next.
                     if let Ok(prepared) = Prepared::decode(job.path, job.target) {
                         let _ = job.reply.send(prepared);
                     }

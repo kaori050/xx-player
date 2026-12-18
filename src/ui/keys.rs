@@ -1,5 +1,5 @@
-//! Разбор клавиш по экранам. Текстовые поля (поиск, ввод пути, имени) получают
-//! клавиши первыми, поэтому горячие клавиши не мешают обычному вводу.
+//! Handle keys by screen. Text fields (search, path input, name input) receive
+//! keys first so hotkeys do not interfere with ordinary typing.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -16,7 +16,7 @@ use crate::ui::input::InputResult;
 
 pub const SEEK_STEP: f64 = 5.0;
 
-/// Разделы экрана настроек.
+/// Settings screen sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Library,
@@ -52,17 +52,17 @@ pub enum Provider {
     Jamendo,
 }
 
-/// Пункты экрана настроек.
+/// Settings screen items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingItem {
-    // Медиатека
+    // Library
     Folders,
     ImportDir,
     AutoScan,
     Rescan,
     ImportM3u,
     Filter,
-    // Звук
+    // Audio
     Volume,
     Device,
     WasapiExclusive,
@@ -77,7 +77,7 @@ pub enum SettingItem {
     AutoPreamp,
     EqScreen,
     Sleep,
-    // Внешний вид
+    // Appearance
     Color,
     Layout,
     PlaybackAlignment,
@@ -86,26 +86,26 @@ pub enum SettingItem {
     VinylMotion,
     Language,
     Startup,
-    // Визуализатор
+    // Visualizer
     Bands,
     Fps,
     ReduceMotion,
     Demo,
-    // Обложки
+    // Cover art
     CoversOnline,
     CoverChoose,
     CoverFile,
     CoverPlaceholder,
     CacheLimit,
     CacheClear,
-    // Онлайн-поиск
+    // Online search
     Network,
     Contact,
     Country,
     OnlyConfirmed,
     ProviderToggle(Provider),
     JamendoKey,
-    // Управление
+    // Controls
     Hotkey(Action),
     ResetHotkeys,
     ResetAll,
@@ -193,7 +193,7 @@ pub const SECTIONS: &[(Section, &[SettingItem])] = &[
     ),
 ];
 
-/// Строка экрана настроек: заголовок раздела или пункт.
+/// Settings screen row: section heading or item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
     Header(Section),
@@ -223,7 +223,7 @@ pub fn settings_items() -> Vec<SettingItem> {
         .collect()
 }
 
-/// Страны для магазинов (Qobuz работает по витринам стран).
+/// Store countries (Qobuz uses country-specific storefronts).
 pub const COUNTRIES: &[&str] = &[
     "FR", "DE", "GB", "IT", "ES", "NL", "BE", "CH", "AT", "US", "CA", "AU", "JP",
 ];
@@ -275,7 +275,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent) {
         }
     }
 
-    // 1. Модальные текстовые поля.
+    // 1. Modal text fields.
     if app.prompt.is_some() {
         handle_prompt(app, k);
         return;
@@ -355,7 +355,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent) {
         }
         Screen::Mini => handle_mini(app, k),
         Screen::Demo => {
-            // Любая из клавиш выхода возвращает предыдущий экран; воспроизведение не трогаем.
+            // Any exit key returns to the previous screen without interrupting playback.
             if matches!(k.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Backspace)
                 || is_char(&k, 'q')
                 || is_char(&k, 'd')
@@ -366,7 +366,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent) {
     }
 }
 
-/// Действия, общие для основного, компактного экрана и EQ.
+/// Actions shared by the main screen, mini mode, and EQ.
 fn handle_transport(app: &mut App, act: Action) -> bool {
     match act {
         Action::PlayPause => app.toggle_pause(),
@@ -381,7 +381,7 @@ fn handle_transport(app: &mut App, act: Action) -> bool {
     true
 }
 
-/// Глобальные действия (основной и компактный экран).
+/// Global actions (main screen and mini mode).
 fn handle_global(app: &mut App, act: Action) -> bool {
     match act {
         Action::Quit => app.quit = true,
@@ -552,7 +552,7 @@ fn handle_mini(app: &mut App, k: KeyEvent) {
     }
 }
 
-/// Пункты меню «Ещё» (M).
+/// More menu (M) items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoreItem {
     FlacSearch,
@@ -627,7 +627,7 @@ pub fn run_more(app: &mut App, item: MoreItem) {
 
 fn handle_cover_picker(app: &mut App, k: KeyEvent) {
     let Some(sel) = app.cover_picker else { return };
-    let n = app.cover.as_ref().map(|c| c.candidates.len()).unwrap_or(0) + 1; // + «без обложки»
+    let n = app.cover.as_ref().map(|c| c.candidates.len()).unwrap_or(0) + 1; // + "No cover"
     match k.code {
         KeyCode::Esc => app.cover_picker = None,
         KeyCode::Up => app.cover_picker = Some(sel.saturating_sub(1)),
@@ -680,7 +680,7 @@ fn handle_search(app: &mut App, k: KeyEvent) {
             KeyCode::Down => s.sel = (s.sel + 1).min(s.hits.len().saturating_sub(1)),
             KeyCode::PageUp => s.sel = s.sel.saturating_sub(10),
             KeyCode::PageDown => s.sel = (s.sel + 10).min(s.hits.len().saturating_sub(1)),
-            // Tab — добавить найденный трек в очередь, не прерывая поиск.
+            // Tab adds the found track to the queue without interrupting search.
             KeyCode::Tab => app.activate_search_hit(true),
             _ => {}
         },
@@ -690,7 +690,7 @@ fn handle_search(app: &mut App, k: KeyEvent) {
 
 fn handle_picker(app: &mut App, k: KeyEvent) {
     let Some(p) = &mut app.picker else { return };
-    let n = app.playlists.len() + 1; // + «Новый плейлист…»
+    let n = app.playlists.len() + 1; // + "New playlist…"
     match k.code {
         KeyCode::Esc => app.picker = None,
         KeyCode::Up => p.sel = p.sel.saturating_sub(1),
@@ -739,7 +739,7 @@ fn handle_browse(app: &mut App, k: KeyEvent) {
         app.screen = Screen::Main;
         return;
     };
-    // Элемент 0 — «выбрать эту папку», 1 — «..», далее подкаталоги.
+    // Item 0 is "Select this folder", item 1 is "..", followed by subdirectories.
     let n = b.entries.len() + 2;
     match k.code {
         KeyCode::Up => b.sel = b.sel.saturating_sub(1),
@@ -804,7 +804,7 @@ fn handle_roots(app: &mut App, k: KeyEvent) {
 }
 
 fn handle_settings(app: &mut App, k: KeyEvent) {
-    // Режим записи новой клавиши.
+    // New hotkey capture mode.
     if let Some(act) = app.hotkey_capture {
         match k.code {
             KeyCode::Esc => app.hotkey_capture = None,
@@ -824,7 +824,7 @@ fn handle_settings(app: &mut App, k: KeyEvent) {
                         app.save_keymap();
                         app.notify(format!("{}: {}", app.t(&format!("act_{}", act.id())), spec.format()));
                     }
-                    // Конфликт — остаёмся в режиме записи, показываем причину.
+                    // On a conflict, remain in capture mode and show the reason.
                     Err(e) => app.notify(bind_error(app, e)),
                 }
             }
@@ -843,7 +843,7 @@ fn handle_settings(app: &mut App, k: KeyEvent) {
         KeyCode::Down => app.settings_sel = (sel + 1).min(n - 1),
         KeyCode::Home => app.settings_sel = 0,
         KeyCode::End => app.settings_sel = n - 1,
-        // PgUp/PgDn — к началу предыдущего/следующего раздела.
+        // PgUp/PgDn jump to the beginning of the previous or next section.
         KeyCode::PageDown | KeyCode::PageUp => {
             let rows = settings_rows();
             let pos_of = |i: usize| {
@@ -1075,7 +1075,7 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
         }
         SettingItem::Demo => {
             if enter {
-                // Возврат из демо — на экран настроек.
+                // Return from demo mode to the settings screen.
                 app.return_screen = Screen::Settings;
                 app.demo_t0 = std::time::Instant::now();
                 app.screen = Screen::Demo;
@@ -1175,7 +1175,7 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
 }
 
 fn handle_eq(app: &mut App, k: KeyEvent) {
-    // Стрелки и буквы EQ имеют приоритет; транспорт — только пробел, N/P, +/-.
+    // EQ arrows and letter shortcuts take priority; transport uses only Space, N/P, and +/-.
     if let Some(act) = app.keymap.action_for(&k)
         && matches!(
             act,

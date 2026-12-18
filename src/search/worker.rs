@@ -1,6 +1,6 @@
-//! Фоновый поиск. Каждый источник выполняется в своём потоке с таймаутом HTTP — сбой или
-//! медленный ответ одного источника не задерживает остальные. Ответ устаревшего поколения
-//! (пользователь продолжил ввод) не отправляется и не заменяет новые результаты.
+//! Background search. Each source runs in its own thread with an HTTP timeout so a failure or
+//! slow response from one source does not delay the others. Results from an outdated generation
+//! (the user continued typing) are neither sent nor used to replace newer results.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +32,7 @@ pub enum Update {
         source: Source,
         results: Vec<SearchResult>,
     },
-    /// Переходы в магазины (без сети).
+    /// Store links (no network access).
     Stores {
         generation: u64,
         results: Vec<SearchResult>,
@@ -43,7 +43,7 @@ pub enum Update {
         error: String,
         offline: bool,
     },
-    /// Треклист и ссылки магазинов выбранного релиза.
+    /// Tracklist and store links for the selected release.
     Detail {
         generation: u64,
         mbid: String,
@@ -78,7 +78,7 @@ pub fn is_offline(e: &NetError) -> bool {
     }
 }
 
-/// Сетевые операции источников (подменяются в тестах: таймаут, ошибки, фикстуры).
+/// Network operations for sources (replaced in tests to simulate timeouts, errors, and fixtures).
 pub trait Net: Send + Sync {
     fn recordings(&self, q: &Query, page: u32) -> Result<Vec<musicbrainz::MbRecording>, NetError>;
     fn releases(&self, q: &Query, page: u32) -> Result<Vec<SearchResult>, NetError>;
@@ -107,7 +107,7 @@ pub struct SearchWorker {
     pub latest: Arc<AtomicU64>,
     cache_dir: Option<PathBuf>,
     http: Option<(String, Arc<dyn Net>)>,
-    /// Подмена сетевого слоя (тесты).
+    /// Substitute the network layer for tests.
     pub net_override: Option<Arc<dyn Net>>,
 }
 
@@ -137,14 +137,14 @@ impl SearchWorker {
         self.http.as_ref().unwrap().1.clone()
     }
 
-    /// Запустить поиск; возвращает список источников, от которых ждём ответ.
+    /// Start a search, returning the sources from which responses are expected.
     pub fn start(&mut self, job: Job) -> Vec<Source> {
         let g = job.generation;
         self.latest.store(g, Ordering::SeqCst);
         let q = job.query.clone();
         let mut pending = vec![];
 
-        // Медиатека — всегда (работает и без сети).
+        // Always include the library (it works offline too).
         {
             let tx = self.tx.clone();
             let latest = self.latest.clone();
@@ -155,7 +155,7 @@ impl SearchWorker {
             pending.push(Source::Local);
             std::thread::spawn(move || {
                 let all = providers::local(&q, &local);
-                // Локальные результаты — треки; во вкладке релизов показываются только на первой странице.
+                // Local results are tracks; show them only on the first page of the releases tab.
                 let results: Vec<SearchResult> = if tab == Tab::Tracks || page == 0 {
                     all.into_iter()
                         .skip((page * providers::PAGE) as usize * (tab == Tab::Tracks) as usize)
@@ -174,7 +174,7 @@ impl SearchWorker {
             });
         }
 
-        // Переходы в магазины — без сети, только вкладка релизов, первая страница.
+        // Store links are offline, shown only on the first page of the releases tab.
         if job.tab == Tab::Releases && job.page == 0 && !q.text.is_empty() {
             let t = &job.network.providers;
             let results: Vec<SearchResult> = providers::STORES
@@ -218,7 +218,7 @@ impl SearchWorker {
                         });
                     }
                 };
-                // Записи нужны в обеих вкладках (релизы, содержащие трек).
+                // Recordings are needed in both tabs (releases containing the track).
                 let recs = match http.recordings(&q, page) {
                     Ok(r) => r,
                     Err(e) => return send_err(e),
@@ -280,7 +280,7 @@ impl SearchWorker {
         pending
     }
 
-    /// Треклист и отношения URL релиза (команда «к трекам релиза»).
+    /// Tracklist and release URL relationships (the "open release tracks" action).
     pub fn detail(&mut self, generation: u64, mbid: String, q: Query, network: &NetworkSettings) {
         if !network.enabled {
             let _ = self.tx.send(Update::DetailFailed {
@@ -358,7 +358,7 @@ mod tests {
         assert!(sources.iter().any(|(s, n)| *s == Source::Qobuz && *n == 4));
     }
 
-    /// Медленный источник: «сеть» отвечает таймаутом через 400 мс, Jamendo — ошибкой формата.
+    /// Slow source: the "network" times out after 400 ms; Jamendo returns a format error.
     struct SlowNet;
     impl Net for SlowNet {
         fn recordings(&self, _: &Query, _: u32) -> Result<Vec<musicbrainz::MbRecording>, NetError> {
@@ -416,8 +416,8 @@ mod tests {
         assert!(jam_err.is_some());
     }
 
-    /// Нет сети: соединение отклонено. Источник помечается «офлайн», медиатека отвечает,
-    /// перегрузка (503) — отдельная ошибка, не «офлайн».
+    /// No network: connection refused. Mark the source offline while the library responds;
+    /// overload (503) is a separate error rather than an offline status.
     struct RefusedNet(String);
     impl Net for RefusedNet {
         fn recordings(&self, _: &Query, _: u32) -> Result<Vec<musicbrainz::MbRecording>, NetError> {
@@ -436,12 +436,12 @@ mod tests {
 
     #[test]
     fn connection_refused_is_offline_and_other_sources_survive() {
-        // Настоящая ошибка ureq при отказе в соединении (закрытый локальный порт).
+        // Actual ureq connection-refused error (closed local port).
         let port = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        // Windows повторяет SYN на закрытый порт ~2 с, поэтому запас по таймауту.
+        // Windows retries SYN packets on a closed port for about 2 seconds, so allow extra timeout headroom.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(10)))
             .build()
@@ -458,7 +458,7 @@ mod tests {
         let mut w = SearchWorker::new(None);
         w.net_override = Some(Arc::new(RefusedNet(msg)));
         let mut j = job(3, "Miles Davis - So What", true);
-        j.tab = Tab::Tracks; // Jamendo отдаёт треки
+        j.tab = Tab::Tracks; // Jamendo returns tracks
         j.network.providers.jamendo = true;
         j.network.jamendo_client_id = "test".into();
         w.start(j);
@@ -527,7 +527,7 @@ mod tests {
                 gens.push(generation);
             }
         }
-        // Первое поколение могло успеть уйти до старта второго, но последний ответ — от второго.
+        // The first generation may have been sent before the second started, but the latest response is from the second.
         assert_eq!(gens.last(), Some(&2));
     }
 }

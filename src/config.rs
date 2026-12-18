@@ -1,7 +1,7 @@
-//! Настройки (TOML через Serde) и пути к каталогам ОС.
+//! Settings (TOML via Serde) and OS directory paths.
 //!
-//! Переменная окружения `XX_PLAYER_HOME` переопределяет все каталоги
-//! (используется в тестах и для портативного режима).
+//! The `XX_PLAYER_HOME` environment variable overrides all directories
+//! (used for tests and portable mode).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -100,7 +100,7 @@ pub struct EqSettings {
     pub gains_db: [f32; BAND_COUNT],
     pub preamp_db: f32,
     pub auto_preamp: bool,
-    /// id встроенного пресета или `user:<имя>`.
+    /// Built-in preset ID or `user:<name>`.
     pub preset: String,
     pub user_presets: Vec<UserPreset>,
     pub parametric: bool,
@@ -165,7 +165,7 @@ impl Default for DeviceProfile {
 #[serde(default)]
 pub struct VisualSettings {
     pub bands: usize,
-    /// 0 — Auto, иначе ручной лимит от 5 до 60.
+    /// 0 selects Auto; otherwise a manual limit between 5 and 60.
     pub fps: u32,
     pub reduce_motion: bool,
 }
@@ -278,7 +278,7 @@ pub enum ImageMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VinylMotion {
-    /// Кадры там, где обновление не мерцает; иначе неподвижная обложка и вращение метки.
+    /// Animate frames where updates do not flicker; otherwise use a static cover and rotating marker.
     #[default]
     Auto,
     Frames,
@@ -324,7 +324,7 @@ impl Default for AppearanceSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct CoverSettings {
-    /// Загрузка обложек через MusicBrainz / Cover Art Archive.
+    /// Download cover art through MusicBrainz / Cover Art Archive.
     pub online: bool,
     pub cache_limit_mb: u32,
 }
@@ -365,15 +365,15 @@ impl Default for ProviderToggles {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct NetworkSettings {
-    /// Общий выключатель сети (онлайн-поиск, подсказки MusicBrainz, Jamendo).
+    /// Master network switch (online search, MusicBrainz suggestions, Jamendo).
     pub enabled: bool,
-    /// Контакт для User-Agent MusicBrainz (URL или e-mail). Пусто — общий адрес проекта.
+    /// MusicBrainz User-Agent contact (URL or email). Empty uses the project's general address.
     pub contact: String,
-    /// Страна магазинов (ISO 3166-1 alpha-2).
+    /// Store country (ISO 3166-1 alpha-2).
     pub country: String,
     pub only_confirmed_flac: bool,
     pub providers: ProviderToggles,
-    /// Ключ Jamendo хранится только в настройках пользователя или в `JAMENDO_CLIENT_ID`.
+    /// The Jamendo key is stored only in user settings or `JAMENDO_CLIENT_ID`.
     pub jamendo_client_id: String,
 }
 
@@ -394,7 +394,7 @@ impl Default for NetworkSettings {
 #[serde(default)]
 pub struct LibrarySettings {
     pub auto_scan: bool,
-    /// Куда копировать импортированные файлы. `None` — `<первая папка>/Imported`.
+    /// Destination for imported files. `None` uses `<first folder>/Imported`.
     pub import_dir: Option<PathBuf>,
 }
 
@@ -415,7 +415,7 @@ pub struct Settings {
     pub config_version: u32,
     pub language: Lang,
     pub volume: f32,
-    /// Идентификатор устройства CPAL; `None` — устройство по умолчанию.
+    /// CPAL device identifier; `None` selects the default device.
     pub device: Option<String>,
     /// The actual endpoint whose settings are stored at the top level.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -438,7 +438,7 @@ pub struct Settings {
     pub covers: CoverSettings,
     pub network: NetworkSettings,
     pub library: LibrarySettings,
-    /// id действия → клавиша (`"space"`, `"shift+f"`, `"ctrl+r"`). Отсутствующие берутся по умолчанию.
+    /// Action ID → key (`"space"`, `"shift+f"`, `"ctrl+r"`). Missing entries use defaults.
     pub hotkeys: BTreeMap<String, String>,
 }
 
@@ -526,8 +526,8 @@ impl Settings {
         }
         prefer
     }
-    /// Загрузка с восстановлением: старые конфиги дополняются значениями по умолчанию,
-    /// повреждённые поля отбрасываются по одному, нечитаемый файл сохраняется как `*.corrupt`.
+    /// Load with recovery: fill in missing settings in older configs with defaults,
+    /// discard damaged fields individually, and save an unreadable file as `*.corrupt`.
     pub fn load(path: &Path) -> (Self, Option<String>) {
         let text = match fs::read_to_string(path) {
             Ok(t) => t,
@@ -539,7 +539,7 @@ impl Settings {
             let backup = path.with_extension("toml.corrupt");
             let _ = fs::copy(path, &backup);
         }
-        // Первый запуск с Auto. Ручные ограничения 5–25 и 35–55 сохраняются.
+        // First launch uses Auto. Preserve manual limits of 5–25 and 35–55.
         if s.config_version < 4 && matches!(s.visual.fps, 30 | 60) {
             s.visual.fps = 0;
         }
@@ -570,7 +570,7 @@ impl Settings {
         let mut dropped = Vec::new();
         for (k, v) in table {
             let mut candidate = good.clone();
-            // Вложенные таблицы сливаем по полям, чтобы не терять соседние значения.
+            // Merge nested tables field by field to preserve neighboring values.
             match (candidate.get_mut(&k), &v) {
                 (Some(toml::Value::Table(dst)), toml::Value::Table(src)) => {
                     let mut merged = dst.clone();
@@ -640,7 +640,7 @@ impl Settings {
     }
 }
 
-/// Запись через временный файл, чтобы не оставить повреждённый TOML при сбое.
+/// Write through a temporary file to prevent a corrupted TOML file on failure.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let dir = path
@@ -752,7 +752,7 @@ mod tests {
         assert!(err.is_some());
         assert_eq!(l, Settings::default());
         assert!(dir.path().join("s.toml.corrupt").exists(), "копия повреждённого файла");
-        // Совсем не TOML.
+        // Not TOML at all.
         fs::write(&p, "\u{0}\u{1}<<<").unwrap();
         let (l, err) = Settings::load(&p);
         assert!(err.is_some() && l == Settings::default());

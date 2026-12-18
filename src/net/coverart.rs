@@ -1,10 +1,10 @@
-//! Cover Art Archive: лицевая обложка релиза. Запрос идёт на coverartarchive.org,
-//! редирект (307) — на archive.org; оба хоста проверяются.
+//! Cover Art Archive: release front cover. Request coverartarchive.org,
+//! then follow the 307 redirect to archive.org; both hosts are validated.
 
 use super::{Http, NetError, musicbrainz::is_mbid};
 
 pub const HOSTS: &[&str] = &["coverartarchive.org", "archive.org", "*.archive.org"];
-/// Лимит размера файла обложки.
+/// Cover image file size limit.
 pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 pub fn front_url(release_mbid: &str) -> String {

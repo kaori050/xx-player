@@ -1,6 +1,6 @@
-//! Цветовые схемы. «Цвет» (палитра) и «Оформление» (раскладка) независимы.
-//! В терминалах без truecolor палитра сводится к 16 цветам, а выделение рисуется
-//! инверсией + жирным, чтобы выбранный пункт оставался видимым.
+//! Color schemes. The color palette and layout are independent.
+//! In terminals without truecolor, reduce the palette to 16 colors and highlight the selection
+//! with reverse video and bold so the selected item stays visible.
 
 use std::cell::Cell;
 
@@ -28,10 +28,10 @@ impl Theme {
     pub fn new(scheme: ColorScheme, truecolor: bool) -> Self {
         if truecolor {
             use ColorScheme::*;
-            // Цвета в формате RRGGBB. Порядок соответствует полям Theme.
+            // Colors in RRGGBB format. Order corresponds to the Theme fields.
             #[rustfmt::skip]
             let colors = match scheme {
-                //              акцент    фон       текст     подпись   шкала     дисплей   выбор     предупр.  ошибка    успех
+                //              accent    bg        fg        dim       faint     panel     selection warning   error     success
                 Cyan         => [0x00CFFF, 0x07131F, 0xDDEEF5, 0x6B8699, 0x1E3345, 0x0C1D2C, 0x0B3D55, 0xFFC83D, 0xFF5555, 0x4CE09A],
                 Green        => [0x39FF14, 0x0A160D, 0xD8F5D0, 0x6A8F66, 0x1C331F, 0x102013, 0x1A4A14, 0xF5D03B, 0xFF5A4A, 0x39FF14],
                 Black        => [0xF0F0F0, 0x000000, 0xF0F0F0, 0xA3A3A3, 0x2A2A2A, 0x0E0E0E, 0x3A3A3A, 0xE8C56A, 0xFF6B6B, 0xC8C8C8],
@@ -90,7 +90,7 @@ impl Theme {
         }
     }
 
-    /// Стиль выделенного пункта. В 16 цветах — инверсия + жирный (виден всегда).
+    /// Style for the selected item. With 16 colors, reverse video and bold keep it visible.
     pub fn sel(&self) -> Style {
         if self.truecolor {
             Style::default()
@@ -102,7 +102,7 @@ impl Theme {
         }
     }
 
-    /// Инвертированная плашка (вкладка, активная полоса EQ).
+    /// Inverted badge (tab or active EQ band).
     pub fn badge(&self) -> Style {
         Style::default()
             .fg(self.bg)
@@ -114,7 +114,7 @@ impl Theme {
         Style::default().fg(self.fg).bg(self.bg)
     }
 
-    /// RGB-фон для смешивания (переход обложки).
+    /// RGB background for blending during cover transitions.
     pub fn bg_rgb(&self) -> (u8, u8, u8) {
         match self.bg {
             Color::Rgb(r, g, b) => (r, g, b),
@@ -127,7 +127,7 @@ pub fn detect_truecolor() -> bool {
     if let Ok(v) = std::env::var("XX_PLAYER_COLORS") {
         return v != "16";
     }
-    // При запуске exe напрямую Windows Terminal не всегда передаёт WT_SESSION.
+    // Windows Terminal does not always pass WT_SESSION when an exe is launched directly.
     #[cfg(windows)]
     if ratatui::crossterm::ansi_support::supports_ansi() {
         return true;
@@ -140,7 +140,7 @@ pub fn detect_truecolor() -> bool {
     if matches!(tp.as_str(), "iTerm.app" | "WezTerm" | "vscode" | "ghostty") {
         return true;
     }
-    // Windows Terminal выставляет WT_SESSION и поддерживает 24 бита.
+    // Windows Terminal sets WT_SESSION and supports 24-bit color.
     std::env::var("WT_SESSION").is_ok()
         || std::env::var("TERM").is_ok_and(|t| t.contains("kitty") || t.contains("direct") || t.contains("alacritty"))
 }
@@ -153,7 +153,7 @@ pub fn set(t: Theme) {
     CURRENT.with(|c| c.set(t));
 }
 
-/// Текущая тема (устанавливается в начале каждого кадра).
+/// Current theme, set at the beginning of every frame.
 pub fn th() -> Theme {
     CURRENT.with(|c| c.get())
 }

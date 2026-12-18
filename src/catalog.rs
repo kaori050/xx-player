@@ -1,7 +1,7 @@
-//! Сетевой каталог — точка расширения для следующих этапов.
+//! Online catalog extension point for future stages.
 //!
-//! Этапы 1–2 работают полностью локально: модуль задаёт интерфейс, но не делает
-//! сетевых запросов. Реализация должна выполняться вне потока UI и аудио-callback.
+//! Stages 1–2 work entirely offline: this module defines the interface but makes
+//! no network requests. Implementations must run outside the UI thread and audio callback.
 
 #![allow(dead_code)]
 
@@ -17,11 +17,11 @@ pub struct CatalogItem {
 pub trait Catalog: Send {
     fn name(&self) -> &str;
     fn search(&mut self, query: &str) -> anyhow::Result<Vec<CatalogItem>>;
-    /// Скачать/подготовить элемент для локального воспроизведения.
+    /// Download or prepare an item for local playback.
     fn fetch(&mut self, item: &CatalogItem) -> anyhow::Result<PathBuf>;
 }
 
-/// Заглушка: сетевой каталог отключён.
+/// Stub: the online catalog is disabled.
 pub struct Disabled;
 
 impl Catalog for Disabled {

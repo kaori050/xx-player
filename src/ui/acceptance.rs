@@ -1,10 +1,10 @@
-//! Приёмочные проверки этапа 5: полный путь пользователя на синтетическом альбоме, ошибки,
-//! частоты 44.1/48/96/192 кГц, порядок поиска и тип ссылки по Enter.
+//! Stage 5 acceptance checks: full user journey with a synthetic album, errors,
+//! 44.1/48/96/192 kHz sample rates, search ordering, and the link type opened by Enter.
 //!
-//! Звуковая карта не нужна: в `cargo test` вывод идёт на виртуальное устройство `xx:null`
-//! (поток по часам с тем же DSP), `xx:null@<частота>` — устройство с одной частотой
-//! (проверка ресемплера), `xx:none` — имитация отсутствия устройств. Браузер не запускается:
-//! `net::open_in_browser` в тестах только проверяет и записывает адрес.
+//! No sound card is required: `cargo test` outputs to the virtual device `xx:null`
+//! (clock-driven stream with the same DSP); `xx:null@<rate>` is a single-rate device
+//! (for resampler tests), and `xx:none` simulates no devices. No browser is launched:
+//! `net::open_in_browser` only validates and records the URL in tests.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -197,8 +197,8 @@ fn cue_lyrics_favorites_history_sleep_and_restart() {
     assert!(app.items().is_empty());
 }
 
-/// Полный путь: создать папку → добавить FLAC с кириллицей и обложкой → F5 → найти → включить →
-/// EQ → цвет и оформление → мини-режим → пауза → демо → перезапуск с восстановлением очереди.
+/// Full journey: create a folder → add FLAC with Cyrillic text and cover art → F5 → find → play →
+/// EQ → color and layout → mini mode → pause → demo → restart with queue restored.
 #[test]
 fn full_user_path_on_synthetic_album() {
     let dir = tempfile::tempdir().unwrap();
@@ -206,7 +206,7 @@ fn full_user_path_on_synthetic_album() {
     app.set_language(crate::i18n::Lang::Ru);
     assert_eq!(app.screen, Screen::AddRoot { first_run: true });
 
-    // 3 — «Создать папку»: поле заполнено путём по умолчанию, Ctrl+U очищает его.
+    // 3 selects "Create a folder": the field contains the default path, and Ctrl+U clears it.
     key(&mut app, KeyCode::Char('3'));
     ctrl(&mut app, 'u');
     let root = dir.path().join("Моя музыка");
@@ -222,7 +222,7 @@ fn full_user_path_on_synthetic_album() {
     let s = render(&mut app, 100, 30);
     assert!(s.contains("нет аудиофайлов"), "{s}");
 
-    // Добавить FLAC с кириллицей и встроенной обложкой, пересканировать по F5.
+    // Add FLAC with Cyrillic text and embedded cover art; rescan with F5.
     let album = root.join("Проверочный Альбом");
     std::fs::create_dir_all(&album).unwrap();
     let f = album_flac(&album, "01 Привет, мир.flac", 44_100, 16, "Привет, мир", true);
@@ -232,7 +232,7 @@ fn full_user_path_on_synthetic_album() {
     wait_scan(&mut app, 1);
     assert_eq!(app.tracks[0].title, "Привет, мир");
 
-    // Поиск: «привет» находит трек; Enter открывает альбом, Enter на треке — воспроизведение.
+    // Search: the Cyrillic query finds the track; Enter opens the album, and Enter on the track plays it.
     key(&mut app, KeyCode::Char('/'));
     type_text(&mut app, "привет");
     wait_for(&mut app, "локальный поиск", 4, |a| {
@@ -259,7 +259,7 @@ fn full_user_path_on_synthetic_album() {
     key(&mut app, KeyCode::Enter);
     assert!(app.search.is_none());
     if !matches!(app.level().nav, Nav::AlbumTracks { .. }) || app.queue.is_empty() {
-        // В зависимости от выбранного пункта Enter открывает альбом — тогда играем трек из списка.
+        // Depending on the selected item, Enter may open the album; then play the track from its list.
         if app.queue.is_empty() {
             key(&mut app, KeyCode::Enter);
         }
@@ -273,13 +273,13 @@ fn full_user_path_on_synthetic_album() {
     assert!(out.device_name.contains("Виртуальный"), "{}", out.device_name);
     assert_eq!(app.status.source.as_ref().unwrap().bits_per_sample, Some(16));
 
-    // Обложка берётся из тегов файла.
+    // Cover art comes from the file's tags.
     wait_for(&mut app, "обложка", 10, |a| {
         a.cover.as_ref().is_some_and(|c| c.image.is_some())
     });
     assert_eq!(app.cover.as_ref().unwrap().source, CoverSource::Tag);
 
-    // Позиция идёт.
+    // Playback position advances.
     wait_for(&mut app, "позиция > 0.6 с", 10, |a| a.engine.position() > 0.6);
 
     // EQ.
@@ -292,7 +292,7 @@ fn full_user_path_on_synthetic_album() {
     key(&mut app, KeyCode::Esc);
     assert_eq!(app.screen, Screen::Main);
 
-    // Цвет и оформление переключаются сразу и сохраняются.
+    // Color and layout switch immediately and are saved.
     let (c0, l0) = (app.settings.appearance.color, app.settings.appearance.layout);
     key(&mut app, KeyCode::Char('c'));
     key(&mut app, KeyCode::Char('o'));
@@ -301,21 +301,21 @@ fn full_user_path_on_synthetic_album() {
     render(&mut app, 120, 34);
     let (c1, l1) = (app.settings.appearance.color, app.settings.appearance.layout);
 
-    // Мини-режим.
+    // Mini mode.
     key(&mut app, KeyCode::Char('v'));
     assert_eq!(app.screen, Screen::Mini);
     let s = render(&mut app, 30, 8);
     assert!(s.contains("Привет"), "{s}");
     key(&mut app, KeyCode::Char('v'));
 
-    // Пауза.
+    // Pause.
     key(&mut app, KeyCode::Char(' '));
     wait_for(&mut app, "пауза", 5, |a| a.status.state == PlayState::Paused);
     let pos = app.engine.position();
     std::thread::sleep(Duration::from_millis(150));
     assert!((app.engine.position() - pos).abs() < 0.02, "на паузе позиция стоит");
 
-    // Демо: подпись, звук и очередь не трогаются.
+    // Demo: display the label without modifying sound or queue state.
     let q = app.queue.clone();
     app.enter_demo();
     let s = render(&mut app, 40, 10);
@@ -325,7 +325,7 @@ fn full_user_path_on_synthetic_album() {
     assert_eq!(app.queue, q);
     assert_eq!(app.status.state, PlayState::Paused);
 
-    // Перезапуск: очередь и позиция восстанавливаются на паузе.
+    // Restart: restore queue and position while paused.
     app.save_session();
     app.shutdown();
     drop(app);
@@ -363,7 +363,7 @@ fn no_device_reports_error_then_virtual_device_recovers() {
     );
     assert_ne!(app.status.state, PlayState::Playing);
     render(&mut app, 100, 30);
-    // Устройство появилось (в тесте — виртуальное): трек продолжается без перезапуска программы.
+    // The device appeared (virtual in this test); the track resumes without restarting the player.
     app.engine.send(Command::SetDevice {
         device: Some("xx:null".into()),
         revision: 0,
@@ -387,7 +387,7 @@ fn corrupt_file_is_reported_and_app_keeps_working_and_quits() {
         !app.tracks.iter().any(|t| t.path == broken),
         "повреждённый файл не попадает в медиатеку"
     );
-    // Воспроизвести напрямую (как из M3U): ошибка в строке состояния, без паники.
+    // Play directly (as from M3U): report the error in the status bar without panicking.
     let good = app.tracks[0].path.clone();
     app.queue = vec![broken.clone(), good.clone()];
     app.play_index(0);
@@ -396,7 +396,7 @@ fn corrupt_file_is_reported_and_app_keeps_working_and_quits() {
     });
     let s = render(&mut app, 100, 30);
     assert!(s.contains("XX Player") || !s.is_empty());
-    // После ошибки следующий трек играет, а выход штатный.
+    // After the error, the next track plays and the player exits normally.
     app.play_index(1);
     wait_for(&mut app, "следующий трек", 10, |a| {
         a.status.state == PlayState::Playing
@@ -419,22 +419,22 @@ fn empty_folder_and_missing_folder() {
     assert!(app.tracks.is_empty());
     let s = render(&mut app, 100, 30);
     assert!(s.contains("нет аудиофайлов") && !s.contains("Идёт сканирование"), "{s}");
-    // Папку удалили между запусками: без паники, сообщение в журнале.
+    // Folder removed between launches: no panic, and a message appears in the log.
     std::fs::remove_dir(&empty).unwrap();
     key(&mut app, KeyCode::F(5));
     wait_for(&mut app, "скан отсутствующей папки", 10, |a| {
         !a.scanning()
     });
     render(&mut app, 100, 30);
-    // Пустая очередь: пробел/следующий ничего не ломают.
+    // Empty queue: Space and Next do not cause problems.
     key(&mut app, KeyCode::Char(' '));
     key(&mut app, KeyCode::Char('n'));
     app.tick();
     assert_eq!(app.status.state, PlayState::Stopped);
 }
 
-/// Терминал без графических протоколов и без ответа на запросы: картинки рисуются полублоками или
-/// текстом, все режимы и размеры (включая 1×1) рисуются без паники.
+/// Terminal without graphics protocols or responses to queries: images use half-blocks or text,
+/// and all modes and sizes (including 1×1) render without panicking.
 #[test]
 fn no_graphics_terminal_all_image_modes_and_resize() {
     assert_eq!(art::choose_backend(ImageMode::Auto, None), art::Backend::Halfblocks);
@@ -463,12 +463,12 @@ fn no_graphics_terminal_all_image_modes_and_resize() {
             }
         }
     }
-    // 16 цветов: выделение видно.
+    // 16 colors: selection is visible.
     app.truecolor = false;
     app.settings.appearance.color = ColorScheme::Green;
     let s = render(&mut app, 100, 30);
     assert!(s.contains("Медиатека") && s.contains("Ля 440"), "{s}");
-    // Мини и EQ на 1×1.
+    // Mini mode and EQ at 1×1.
     for scr in [Screen::Mini, Screen::Eq, Screen::Settings, Screen::Help] {
         app.screen = scr;
         render(&mut app, 1, 1);
@@ -476,7 +476,7 @@ fn no_graphics_terminal_all_image_modes_and_resize() {
     }
 }
 
-// ------------------------------------------------------------------ частоты
+// ------------------------------------------------------------------ sample rates
 
 fn wait_engine(
     h: &EngineHandle,
@@ -509,8 +509,8 @@ fn rate_files(dir: &Path) -> Vec<(u32, u32, PathBuf)> {
         .collect()
 }
 
-/// Устройство принимает любую частоту: поток открывается на частоте файла, ресемплер выключен,
-/// разрядность исходника видна; переключение 44.1 → 48 → 96 → 192 → 44.1.
+/// The device accepts any sample rate: open at the file rate with resampling disabled,
+/// show source bit depth, and switch 44.1 → 48 → 96 → 192 → 44.1.
 #[test]
 fn sample_rates_switch_natively() {
     let dir = tempfile::tempdir().unwrap();
@@ -532,7 +532,7 @@ fn sample_rates_switch_natively() {
         assert_eq!(out.resampled_from, None, "{rate}: без ресемплинга");
         assert_eq!(s.source.as_ref().unwrap().sample_rate, *rate);
         assert_eq!(s.source.as_ref().unwrap().bits_per_sample, Some(*bits));
-        // Позиция идёт с правильной скоростью для этой частоты.
+        // Playback position advances at the correct speed for this sample rate.
         let p0 = h.position();
         std::thread::sleep(Duration::from_millis(300));
         let d = h.position() - p0;
@@ -541,7 +541,7 @@ fn sample_rates_switch_natively() {
     h.send(Command::Shutdown);
 }
 
-/// Устройство с одной частотой (48 кГц): всё, кроме 48 кГц, идёт через ресемплер, и это показано.
+/// Single-rate device (48 kHz): everything except 48 kHz is resampled, and the UI indicates this.
 #[test]
 fn sample_rates_through_fixed_48k_device_are_resampled_and_labelled() {
     let dir = tempfile::tempdir().unwrap();
@@ -725,7 +725,7 @@ fn gapless_rate_change_reopens_native_output_and_keeps_queue_order() {
     });
 }
 
-// ------------------------------------------------------------------ поиск и Enter
+// ------------------------------------------------------------------ search and Enter
 
 fn res(source: Source, kind: ResultKind, entry: Entry, title: &str) -> SearchResult {
     let mut r = SearchResult::new(source, kind, entry, title, "Исполнитель");
@@ -733,8 +733,8 @@ fn res(source: Source, kind: ResultKind, entry: Entry, title: &str) -> SearchRes
     r
 }
 
-/// Сборник с точным совпадением трека и исполнителя стоит выше одиночного трека, даже если трек
-/// сам по себе совпадает лучше и имеет более высокое качество.
+/// A compilation with the exact track and artist ranks above a standalone track even if the track
+/// itself has a better match and higher quality.
 #[test]
 fn compilation_with_exact_match_ranks_before_single_track() {
     let mut comp = res(
@@ -776,9 +776,9 @@ fn press_enter_on(app: &mut App, r: SearchResult) -> Vec<String> {
     crate::net::OPENED.with(|o| o.borrow().clone())
 }
 
-/// Enter открывает правильный тип ссылки: оффер — прямой файл, релиз — страницу релиза,
-/// магазин — проверенную страницу поиска, локальный результат — воспроизведение, а чужой
-/// хост или http не открываются.
+/// Enter opens the correct link type: offer → direct file, release → release page,
+/// store → verified search page, local result → playback; unrelated hosts and
+/// HTTP links are rejected.
 #[test]
 fn enter_opens_the_right_kind_of_link() {
     let dir = tempfile::tempdir().unwrap();
@@ -810,7 +810,7 @@ fn enter_opens_the_right_kind_of_link() {
     let opened = press_enter_on(&mut app, store.clone());
     assert_eq!(opened, vec![store.url.clone().unwrap()]);
 
-    // Каталог без шаблона поиска: открывается каталог, запрос — в сообщении для копирования.
+    // Catalog without a search template: open the catalog and show the query in a message for copying.
     let mut catalog = res(Source::HdTracks, ResultKind::ExternalSearch, Entry::Store, "HDtracks");
     catalog.url = Some("https://www.hdtracks.com/".into());
     catalog.copy_query = true;
@@ -818,18 +818,18 @@ fn enter_opens_the_right_kind_of_link() {
     assert_eq!(opened.len(), 1);
     assert!(app.current_message().is_some());
 
-    // Небезопасные адреса не открываются.
+    // Unsafe URLs are rejected.
     let mut bad = res(Source::MusicBrainz, ResultKind::ReleaseLink, Entry::Album, "Плохо");
     bad.url = Some("http://musicbrainz.org/release/x".into());
     assert!(press_enter_on(&mut app, bad.clone()).is_empty());
     bad.url = Some("https://evil.example/".into());
     assert!(press_enter_on(&mut app, bad).is_empty());
 
-    // Нет ссылки — сообщение, без перехода.
+    // Missing link: show a message without navigating.
     let none = res(Source::MusicBrainz, ResultKind::ReleaseLink, Entry::Album, "Без ссылки");
     assert!(press_enter_on(&mut app, none).is_empty());
 
-    // Локальный результат играет, браузер не открывается.
+    // Local result plays without opening a browser.
     let mut local = res(Source::Local, ResultKind::ConfirmedOffer, Entry::Track, "Ля 440");
     let lp = app.tracks[0].path.clone();
     local.local_path = Some(lp.clone());
@@ -841,7 +841,7 @@ fn enter_opens_the_right_kind_of_link() {
     });
 }
 
-/// Панель «Найти FLAC» после закрытия не мешает горячим клавишам после закрытия.
+/// After closing the Find FLAC panel, hotkeys work normally.
 #[test]
 fn keys_after_flac_panel_closed() {
     let dir = tempfile::tempdir().unwrap();

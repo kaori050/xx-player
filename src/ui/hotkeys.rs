@@ -1,11 +1,11 @@
-//! Переназначаемые горячие клавиши: действия, разбор описания («shift+f», «ctrl+k», «f5»),
-//! проверка конфликтов. Стрелки, Enter, Esc, Tab и Backspace зарезервированы для навигации.
+//! Customizable hotkeys: actions, binding parsing ("shift+f", "ctrl+k", "f5"),
+//! and conflict detection. Arrow keys, Enter, Esc, Tab, and Backspace are reserved for navigation.
 
 use std::collections::BTreeMap;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// Позиции клавиш стандартной ЙЦУКЕН. Текстовые поля получают исходные символы.
+/// Key positions on the standard Russian keyboard layout. Text fields receive the original characters.
 fn qwerty(c: char, shift: bool) -> char {
     if c.is_ascii() {
         return c;
@@ -104,7 +104,7 @@ pub const ACTIONS: &[Action] = &[
 ];
 
 impl Action {
-    /// Ключ в settings.toml и в i18n (`act_<id>`).
+    /// Key used in settings.toml and i18n (`act_<id>`).
     pub fn id(self) -> &'static str {
         match self {
             Action::PlayPause => "play_pause",
@@ -191,7 +191,7 @@ pub struct KeySpec {
 }
 
 impl KeySpec {
-    /// У букв учитываем модификатор Shift, у знаков — сам символ («?», «+»).
+    /// For letters, consider Shift; for punctuation, use the character itself ("?", "+").
     pub fn from_event(k: &KeyEvent) -> Self {
         let k = command_key(*k);
         let mut shift = k.modifiers.contains(KeyModifiers::SHIFT);
@@ -221,7 +221,7 @@ impl KeySpec {
         }
         let (mut ctrl, mut alt, mut shift) = (false, false, false);
         let mut parts: Vec<&str> = s.split('+').collect();
-        // «+» сама по себе и «ctrl++».
+        // "+" by itself and "ctrl++".
         let key = if s.ends_with("++") || s == "+" {
             parts.truncate(parts.len().saturating_sub(2));
             "+"
@@ -302,7 +302,7 @@ impl KeySpec {
         s
     }
 
-    /// Клавиши навигации без модификаторов нельзя назначать действиям.
+    /// Unmodified navigation keys cannot be assigned to actions.
     pub fn reserved(&self) -> bool {
         !self.ctrl
             && !self.alt
@@ -339,7 +339,7 @@ pub struct Keymap {
 }
 
 impl Keymap {
-    /// Пользовательские назначения поверх стандартных; неверные и конфликтующие игнорируются.
+    /// User bindings override defaults; invalid and conflicting bindings are ignored.
     pub fn from_settings(over: &BTreeMap<String, String>) -> (Self, Vec<String>) {
         let mut km = Self {
             map: ACTIONS
@@ -396,12 +396,12 @@ impl Keymap {
             return Some(action);
         }
         // Legacy terminals can synthesize Shift for every uppercase letter.
-        // Prefer explicit Shift bindings, then allow plain letters like S and Ы.
+        // Prefer explicit Shift bindings, then allow plain letters in either keyboard layout.
         if k.shift && !k.ctrl && !k.alt && matches!(ev.code, KeyCode::Char(c) if c.is_uppercase()) {
             return lookup(KeySpec { shift: false, ..k });
         }
-        // На русской раскладке клавиша /? даёт точку и запятую. Терминал
-        // может не передать Shift. Явные назначения на эти знаки приоритетнее.
+        // On the Russian layout, the /? key produces period and comma. The terminal
+        // may omit Shift. Explicit bindings for these characters take precedence.
         let action = match ev.code {
             KeyCode::Char('.') => Action::Search,
             KeyCode::Char(',') => Action::Help,
@@ -410,7 +410,7 @@ impl Keymap {
         (!k.ctrl && !k.alt && Some(self.spec(action)) == KeySpec::parse(action.default_spec())).then_some(action)
     }
 
-    /// Только отличия от стандартных — для settings.toml.
+    /// Only differences from defaults, for settings.toml.
     pub fn to_settings(&self) -> BTreeMap<String, String> {
         self.map
             .iter()
@@ -548,7 +548,7 @@ mod tests {
     #[test]
     fn parse_and_match() {
         let (km, _) = Keymap::from_settings(&BTreeMap::new());
-        // С Caps Lock заглавная F без Shift меняет фильтр.
+        // With Caps Lock, uppercase F without Shift changes the filter.
         assert_eq!(
             km.action_for(&ev(KeyCode::Char('F'), KeyModifiers::SHIFT)),
             Some(Action::FlacSearch)
@@ -589,7 +589,7 @@ mod tests {
         assert_eq!(km.bind(Action::Next, "bad+key"), Err(BindError::Invalid));
         assert_eq!(km.bind(Action::Next, "ctrl+right"), Ok(()));
         assert_eq!(km.to_settings().get("next").map(String::as_str), Some("ctrl+right"));
-        // Из настроек: конфликт игнорируется с предупреждением.
+        // Settings: ignore a conflict and emit a warning.
         let mut over = BTreeMap::new();
         over.insert("next".to_string(), "q".to_string());
         over.insert("unknown".to_string(), "k".to_string());

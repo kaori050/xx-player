@@ -1,4 +1,4 @@
-//! Однофайловый CUE. Позиции INDEX 01 задаются в кадрах CD (75 в секунду).
+//! Single-file CUE. INDEX 01 positions are given in CD frames (75 per second).
 use super::Track;
 use anyhow::{Result, anyhow, ensure};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ impl Segment {
         (frame(self.start), self.end.map(frame))
     }
 
-    // Путь служит ключом очереди, SQLite и сессии. На диске существует только его родитель.
+    // The path is a queue, SQLite, and session key. Only its parent exists on disk.
     pub fn key(self, file: &Path) -> PathBuf {
         file.join(format!(".xx-cue-{}-{}.flac", self.start, self.end.unwrap_or(0)))
     }

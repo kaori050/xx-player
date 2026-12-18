@@ -1,4 +1,4 @@
-//! Локальные синхронизированные тексты LRC. Время хранится в миллисекундах.
+//! Local synchronized LRC lyrics. Timestamps are stored in milliseconds.
 use std::path::Path;
 
 #[derive(Default)]

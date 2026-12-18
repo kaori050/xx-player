@@ -1,7 +1,7 @@
-//! Генерация синтетических аудиофайлов для разработки и тестов.
+//! Generate synthetic audio files for development and tests.
 //!
-//! FLAC пишется минимальным кодировщиком (VERBATIM-подкадры, корректные CRC),
-//! чтобы тесты не зависели от внешних утилит.
+//! Write FLAC using a minimal encoder (VERBATIM subframes and correct CRCs)
+//! so tests do not depend on external utilities.
 
 use std::f64::consts::PI;
 use std::fs;
@@ -87,7 +87,7 @@ fn utf8_coded(n: u64) -> Vec<u8> {
     out
 }
 
-/// Синтетический сигнал: синус с плавным нарастанием/спадом.
+/// Synthetic signal: a sine wave with smooth fade-in and fade-out.
 pub fn sine_samples(rate: u32, channels: usize, secs: f64, freq: f64, amp: f64) -> Vec<f64> {
     let frames = (rate as f64 * secs).round() as usize;
     let mut out = Vec::with_capacity(frames * channels);
@@ -100,7 +100,7 @@ pub fn sine_samples(rate: u32, channels: usize, secs: f64, freq: f64, amp: f64) 
     out
 }
 
-/// Только для тестов: FLAC без обложки.
+/// Test-only FLAC without cover art.
 #[cfg(test)]
 pub fn write_flac(
     path: &Path,
@@ -113,7 +113,7 @@ pub fn write_flac(
     write_flac_with_picture(path, rate, bits, channels, samples, tags, None)
 }
 
-/// PNG-обложка для синтетики (градиент заданного цвета).
+/// PNG cover for synthetic audio (gradient of the specified color).
 pub fn cover_png(size: u32, rgb: [u8; 3]) -> Vec<u8> {
     let img = image::RgbImage::from_fn(size, size, |x, y| {
         let k = (x + y) as f32 / (2 * size) as f32;
@@ -130,7 +130,7 @@ pub fn cover_png(size: u32, rgb: [u8; 3]) -> Vec<u8> {
     out
 }
 
-/// То же, с блоком PICTURE (лицевая обложка, PNG) — как у реальных релизов.
+/// The same, with a PICTURE block (PNG front cover), as in real releases.
 #[allow(clippy::too_many_arguments)]
 pub fn write_flac_with_picture(
     path: &Path,
@@ -181,11 +181,11 @@ pub fn write_flac_with_picture(
     }
     if let Some(png) = picture_png {
         let mut pb = Vec::new();
-        pb.extend_from_slice(&3u32.to_be_bytes()); // лицевая обложка
+        pb.extend_from_slice(&3u32.to_be_bytes()); // front cover
         let mime = b"image/png";
         pb.extend_from_slice(&(mime.len() as u32).to_be_bytes());
         pb.extend_from_slice(mime);
-        pb.extend_from_slice(&0u32.to_be_bytes()); // описание
+        pb.extend_from_slice(&0u32.to_be_bytes()); // description
         for v in [0u32, 0, 24, 0] {
             pb.extend_from_slice(&v.to_be_bytes());
         }
@@ -204,9 +204,9 @@ pub fn write_flac_with_picture(
         let mut w = BitWriter::new();
         w.put(0b11111111111110, 14);
         w.put(0, 1);
-        w.put(0, 1); // фиксированный размер блока
-        w.put(0b0111, 4); // размер блока: 16 бит в конце заголовка
-        w.put(0b0000, 4); // частота из STREAMINFO
+        w.put(0, 1); // fixed block size
+        w.put(0b0111, 4); // block size: 16 bits at the end of the header
+        w.put(0b0000, 4); // sample rate from STREAMINFO
         w.put(ch_code, 4);
         w.put(size_code, 3);
         w.put(0, 1);
@@ -290,9 +290,9 @@ pub fn write_wav_sine(path: &Path, rate: u32, bits: u16, channels: usize, secs: 
     )
 }
 
-/// Небольшая демонстрационная медиатека: два исполнителя, Hi-Res и CD-качество,
-/// Unicode и пробелы в путях, плюс один повреждённый файл.
-/// Исполнитель, альбом, частота, разрядность, треки (название, частота тона).
+/// Small demo library: two artists, Hi-Res and CD quality,
+/// Unicode and spaces in paths, plus a damaged file.
+/// Artist, album, sample rate, bit depth, tracks (title, tone frequency).
 type DemoAlbum = (&'static str, &'static str, u32, u32, &'static [(&'static str, f64)]);
 
 pub fn generate_demo_library(root: &Path) -> Result<Vec<std::path::PathBuf>> {
@@ -320,7 +320,7 @@ pub fn generate_demo_library(root: &Path) -> Result<Vec<std::path::PathBuf>> {
             &[("1 kHz", 1000.0), ("8 kHz", 8000.0)],
         ),
     ];
-    // Обложки: у первого альбома — встроенная (PICTURE), у второго — cover.png в папке, у третьего нет.
+    // Cover art: embedded PICTURE for the first album, folder cover.png for the second, none for the third.
     let embedded = cover_png(96, [0, 180, 230]);
     fs::create_dir_all(root.join("Синтетика").join("Низы"))?;
     fs::write(

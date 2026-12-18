@@ -1,12 +1,12 @@
-//! Сопоставление: нормализация Unicode (NFKD, без диакритики, casefold), версии трека
-//! (live, remix, remaster…), сравнение исполнителя и названия, ISRC/MBID.
+//! Matching: Unicode normalization (NFKD, remove diacritics, case-fold), track versions
+//! (live, remix, remaster…), title and artist comparison, ISRC/MBID.
 
 use std::collections::BTreeSet;
 
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-/// Нормализованная строка для сравнения.
+/// Normalized string for comparison.
 pub fn normalize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.nfkd() {
@@ -19,7 +19,7 @@ pub fn normalize(s: &str) -> String {
                 continue;
             }
             '’' | '\'' | '`' | '´' => continue,
-            // Буквы, которые NFKD не раскладывает.
+            // Letters that NFKD does not decompose.
             'æ' | 'Æ' | 'œ' | 'Œ' | 'ß' | 'þ' | 'Þ' => {
                 out.push_str(match c {
                     'æ' | 'Æ' => "ae",
@@ -40,7 +40,7 @@ pub fn normalize(s: &str) -> String {
         }
     }
     let words: Vec<&str> = out.split_whitespace().collect();
-    // Артикль в начале не влияет на совпадение («The Beatles» ≈ «Beatles»).
+    // A leading article does not affect matching ("The Beatles" ≈ "Beatles").
     let words: Vec<&str> = if words.len() > 1 && matches!(words[0], "the" | "a" | "an" | "les" | "la" | "le") {
         words[1..].to_vec()
     } else {
@@ -76,7 +76,7 @@ impl Version {
     }
 }
 
-/// Признаки версии из названия и уточнения (disambiguation).
+/// Version indicators in the title and disambiguation.
 pub fn versions(text: &str) -> BTreeSet<Version> {
     let n = normalize(text);
     let mut v = BTreeSet::new();
@@ -112,7 +112,7 @@ pub fn versions(text: &str) -> BTreeSet<Version> {
     v
 }
 
-/// Название без скобок с версией: «So What (Live)» → «so what».
+/// Title without parenthesized version information: "So What (Live)" → "so what".
 pub fn base_title(s: &str) -> String {
     let mut out = String::new();
     let mut depth = 0;
@@ -134,7 +134,7 @@ fn tokens(s: &str) -> BTreeSet<String> {
     normalize(s).split_whitespace().map(String::from).collect()
 }
 
-/// Сходство двух строк 0..1 (точное совпадение = 1; иначе доля общих слов).
+/// String similarity from 0 to 1 (exact match = 1; otherwise the proportion of shared words).
 pub fn similarity(a: &str, b: &str) -> f32 {
     let (na, nb) = (normalize(a), normalize(b));
     if na.is_empty() || nb.is_empty() {
@@ -149,7 +149,7 @@ pub fn similarity(a: &str, b: &str) -> f32 {
     common / union
 }
 
-/// Исполнитель совпадает: точное совпадение, либо один из участников («A & B», «A feat. B»).
+/// Artist match: exact match or one of the contributors ("A & B", "A feat. B").
 pub fn artist_matches(query_artist: &str, credit: &str) -> bool {
     let q = normalize(query_artist);
     let c = normalize(credit);
@@ -177,7 +177,7 @@ pub struct MatchInput<'a> {
     pub mbid: Option<&'a str>,
 }
 
-/// Оценка совпадения кандидата с запросом: 0..100.
+/// Candidate match score against the query: 0..100.
 pub fn score(q: &MatchInput, artist: &str, title: &str, cand_isrcs: &[String], cand_mbid: &str) -> u32 {
     if let Some(i) = q.isrc
         && cand_isrcs.iter().any(|x| x.eq_ignore_ascii_case(i))
@@ -202,7 +202,7 @@ pub fn score(q: &MatchInput, artist: &str, title: &str, cand_isrcs: &[String], c
     } else {
         similarity(&base_title(q.title), &base_title(title)) * 0.8
     };
-    // Версия: «So What (Live)» не должен равняться студийной записи.
+    // Version: "So What (Live)" must not match the studio recording exactly.
     let (qv, cv) = (versions(q.title), versions(title));
     let version_penalty = if qv == cv { 0.0 } else { 0.25 };
     (((a * 0.45 + t * 0.55) - version_penalty).clamp(0.0, 1.0) * 99.0).round() as u32
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(normalize("Sigur Rós — Ágætis byrjun"), "sigur ros agaetis byrjun");
         assert_eq!(normalize("The Beatles"), "beatles");
         assert_eq!(normalize("Simon & Garfunkel"), "simon and garfunkel");
-        assert_eq!(normalize("ＡＢＣ"), "abc"); // полноширинные
+        assert_eq!(normalize("ＡＢＣ"), "abc"); // full-width characters
         assert_eq!(normalize("Don’t Stop"), "dont stop");
         assert_eq!(normalize("Ёжик в тумане"), "ежик в тумане");
     }

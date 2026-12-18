@@ -1,4 +1,4 @@
-//! Отрисовка всех экранов (Ratatui).
+//! Rendering for all screens (Ratatui).
 
 use std::time::Instant;
 
@@ -137,7 +137,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-// ---------------------------------------------------------------- главное окно
+// ---------------------------------------------------------------- main screen
 
 fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
     if area.height < 10 || area.width < 30 {
@@ -312,7 +312,7 @@ pub(super) fn draw_navigation(f: &mut Frame, app: &mut App, area: Rect, level: &
     };
     let mut list_items = list_items;
     if app.tracks.is_empty() && !items.is_empty() && level.nav == Nav::Home {
-        // Подсказка под пунктами меню; выделить её нельзя (move_sel ограничен числом пунктов).
+        // A hint below the menu items; it cannot be selected because move_sel is bounded by the item count.
         let hint = if app.roots.is_empty() {
             app.t("empty_library_hint")
         } else if app.scanning() {
@@ -450,7 +450,7 @@ pub(super) fn spectrum(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// «Винил»: вращающаяся пластинка, под ней сведения о треке.
+/// Vinyl: a spinning record with track details below.
 fn draw_info_vinyl(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     let b = block(app.t("layout_vinyl"));
     let inner = b.inner(area);
@@ -505,7 +505,7 @@ fn draw_info_vinyl(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     playing && !parts[1].is_empty()
 }
 
-/// «Минимал»: статичная квадратная обложка без декоративной рамки, текст под ней.
+/// Minimal: a static square cover without a decorative border, with text below.
 fn draw_info_minimal(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     let (track, playing) = info_track(app);
     let inner = Rect {
@@ -551,7 +551,7 @@ fn draw_info_minimal(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     playing && !parts[2].is_empty()
 }
 
-// Сегментные цифры 3×3 (оригинальный рисунок для «Hi-Fi 90-х»).
+// 3×3 segmented digits (original design for the 90s Hi-Fi layout).
 const SEG: [[&str; 3]; 10] = [
     ["┏━┓", "┃ ┃", "┗━┛"],
     ["  ┓", "  ┃", "  ┻"],
@@ -565,7 +565,7 @@ const SEG: [[&str; 3]; 10] = [
     ["┏━┓", "┗━┫", "╺━┛"],
 ];
 
-/// Сегментный таймер «MM:SS»: незажжённые сегменты — бледные восьмёрки (как у ЖК).
+/// Segmented MM:SS timer: unlit segments form dim figure eights, like an LCD.
 pub fn draw_segment_time(buf: &mut Buffer, x: u16, y: u16, text: &str, lit: Style, unlit: Style) -> u16 {
     let mut cx = x;
     for ch in text.chars() {
@@ -593,7 +593,7 @@ pub fn draw_segment_time(buf: &mut Buffer, x: u16, y: u16, text: &str, lit: Styl
 fn vu_line(label: &str, peak: f32, width: u16, t: &Theme) -> Line<'static> {
     let db = if peak <= 1e-6 { -60.0 } else { 20.0 * peak.log10() };
     let w = (width as usize).saturating_sub(12).max(8);
-    // Шкала −40…+3 dB; отметка 0 dB — на 40/43 ширины.
+    // Scale from −40 to +3 dB; the 0 dB mark is at 40/43 of the width.
     let frac = ((db + 40.0) / 43.0).clamp(0.0, 1.0);
     let n = (frac * w as f32).round() as usize;
     let zero = (40.0 / 43.0 * w as f32) as usize;
@@ -624,7 +624,7 @@ fn vu_line(label: &str, peak: f32, width: u16, t: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
-/// «Hi-Fi 90-х»: моноширинный дисплей, сегментный таймер, VU-метры L/R.
+/// 90s Hi-Fi: monospaced display, segmented timer, and L/R VU meters.
 fn draw_info_hifi(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     let t = th();
     let b = block("XX-90 DIGITAL").border_type(BorderType::Double);
@@ -672,7 +672,7 @@ fn draw_info_hifi(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     .split(disp);
     let lcd = Style::default().fg(t.accent).bg(t.panel);
     let w = disp.width as usize;
-    // Строка состояния дисплея.
+    // Display status line.
     let state = match app.status.state {
         PlayState::Playing => "PLAY",
         PlayState::Paused => "PAUSE",
@@ -700,7 +700,7 @@ fn draw_info_hifi(f: &mut Frame, app: &mut App, area: Rect) -> bool {
         }
     );
     f.render_widget(Paragraph::new(format!("{head:<w$}")).style(lcd), rows[0]);
-    // Сегментный таймер.
+    // Segmented timer.
     f.render_widget(Block::default().style(Style::default().bg(t.panel)), rows[1]);
     let pos = app.engine.position();
     let secs = if pos.is_finite() { pos.max(0.0) as u64 } else { 0 };
@@ -723,7 +723,7 @@ fn draw_info_hifi(f: &mut Frame, app: &mut App, area: Rect) -> bool {
             Style::default().fg(t.dim).bg(t.panel),
         );
     }
-    // Бегущая строка в верхнем регистре, моноширинно.
+    // Monospaced uppercase scrolling text.
     let title = track
         .as_ref()
         .map(|tr| {
@@ -776,7 +776,7 @@ fn state_icon(s: PlayState) -> &'static str {
 pub fn source_line(app: &App) -> String {
     match &app.status.source {
         Some(s) => {
-            // Некоторые декодеры (ALAC) не сообщают разрядность — берём её из метаданных файла.
+            // Some decoders (ALAC) do not report bit depth; use file metadata instead.
             let bits = s
                 .bits_per_sample
                 .or_else(|| app.current_track().map(|t| t.bits).filter(|b| *b > 0))
@@ -1345,7 +1345,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-// ---------------------------------------------------------------- обложка и спектр
+// ---------------------------------------------------------------- cover art and spectrum
 
 pub struct SpectrumWidget<'a> {
     pub bars: &'a [f32],
@@ -1410,7 +1410,7 @@ impl Widget for SpectrumWidget<'_> {
     }
 }
 
-// ---------------------------------------------------------------- компактный и деморежим
+// ---------------------------------------------------------------- compact and demo modes
 
 fn draw_mini(f: &mut Frame, app: &mut App, area: Rect, demo: bool) {
     let t = app.demo_t0.elapsed().as_secs_f64();
@@ -1439,7 +1439,7 @@ fn draw_mini(f: &mut Frame, app: &mut App, area: Rect, demo: bool) {
             })
             .unwrap_or_else(|| app.t("nothing_playing").into())
     };
-    // Текстовый резерв для очень маленького окна.
+    // Text fallback for very small windows.
     if area.width < 24 || area.height < 5 {
         if !demo && area.width >= 20 && area.height >= 2 {
             draw_progress(f, app, Rect::new(area.x, area.y, area.width, 1));
@@ -1554,7 +1554,7 @@ fn draw_eq(f: &mut Frame, app: &mut App, area: Rect) {
     ])
     .split(inner);
 
-    // Ползунки полос.
+    // Band sliders.
     let sliders = rows[0];
     let col_w = (sliders.width / BAND_COUNT as u16).max(4);
     let bar_rows = sliders.height.saturating_sub(2);
@@ -1621,7 +1621,7 @@ fn draw_eq(f: &mut Frame, app: &mut App, area: Rect) {
         );
     }
 
-    // Кривая АЧХ.
+    // Frequency response curve.
     if curve_h > 0 {
         let gains = eqs.gains_db;
         let hi = (fs as f64 * 0.49).min(20_000.0);
@@ -1661,7 +1661,7 @@ fn draw_eq(f: &mut Frame, app: &mut App, area: Rect) {
         f.render_widget(canvas, rows[1]);
     }
 
-    // Предусиление, метры, клиппинг.
+    // Preamp, meters, clipping.
     let clip = app.clip_until.is_some_and(|t| Instant::now() < t);
     let lim = app.shared.limiter_gr_db.load();
     let info = vec![
@@ -1757,7 +1757,7 @@ fn meter_line(label: &str, peak: f32, width: u16) -> Line<'static> {
     ])
 }
 
-// ---------------------------------------------------------------- настройки и прочие экраны
+// ---------------------------------------------------------------- settings and other screens
 
 fn setting_value(app: &App, item: SettingItem) -> String {
     let s = &app.settings;
@@ -2130,7 +2130,7 @@ fn draw_settings(f: &mut Frame, app: &mut App, area: Rect) {
                 let val = setting_value(app, it);
                 let lw = 30usize.min(w / 2).min(w.saturating_sub(24).max(8));
                 let v = truncate(&val, w.saturating_sub(lw + 6));
-                // Конфликт клавиш подсвечивается (на случай ручной правки settings.toml).
+                // Highlight conflicting keys (in case settings.toml was edited manually).
                 let st = if matches!(it, SettingItem::Hotkey(a) if app.keymap.conflict(a, &app.keymap.spec(a)).is_some())
                 {
                     Style::default().fg(t.err)
@@ -2496,7 +2496,7 @@ fn draw_roots(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(Paragraph::new(msg).style(Style::default().fg(th().dim)), rows[1]);
 }
 
-// ---------------------------------------------------------------- оверлеи
+// ---------------------------------------------------------------- overlays
 
 fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(s) = &app.search else { return };

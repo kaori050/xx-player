@@ -1,12 +1,12 @@
-//! Онлайн-поиск FLAC (этап 4): модель результатов, фильтры и ранжирование.
+//! Online FLAC search (stage 4): result model, filtering, and ranking.
 //!
-//! Каждый адаптер возвращает явный тип результата:
-//! * `ConfirmedOffer` — источник документированно подтверждает загрузку в FLAC (Jamendo API
-//!   с `audiodlformat=flac` и `audiodownload_allowed`), либо локальный файл, проверенный декодером;
-//! * `ReleaseLink` — страница релиза/трека (MusicBrainz) или ссылка из отношений URL релиза
-//!   («purchase for download», «free download»); формат и качество — «не указано»;
-//! * `ExternalSearch` — переход на проверенную страницу поиска магазина (или в каталог
-//!   с копированием запроса). Это не оффер: URL карточки не угадывается.
+//! Each adapter returns an explicit result type:
+//! * `ConfirmedOffer`: the source explicitly confirms FLAC downloads (Jamendo API
+//!   with `audiodlformat=flac` and `audiodownload_allowed`), or a local file verified by the decoder.
+//! * `ReleaseLink`: release/track page (MusicBrainz) or a link from release URL relationships
+//!   ("purchase for download", "free download"); format and quality are unspecified.
+//! * `ExternalSearch`: navigate to a verified store search page (or a catalog
+//!   with the query ready to copy). It is not an offer; the listing URL is never guessed.
 
 pub mod local;
 pub mod matching;
@@ -58,17 +58,17 @@ pub enum ResultKind {
     ConfirmedOffer,
 }
 
-/// Что это за объект — для порядка выдачи.
+/// Object type used to order results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entry {
-    /// Плейлист, доступный для скачивания. Ни один подключённый источник такого не предлагает,
-    /// поэтому слот пуст; тип оставлен, чтобы порядок был явным.
+    /// A downloadable playlist. None of the connected sources offers one,
+    /// so the slot is empty; the type remains to make the order explicit.
     #[allow(dead_code)]
     DownloadPlaylist,
     Album,
     Compilation,
     Track,
-    /// Переход в магазин (не объект каталога).
+    /// Open a store (not a catalog item).
     Store,
 }
 
@@ -83,13 +83,13 @@ pub enum Availability {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Quality {
-    /// `Some(true)` — формат FLAC подтверждён источником/декодером.
+    /// `Some(true)` means the source or decoder confirmed the FLAC format.
     pub flac: Option<bool>,
     pub bits: Option<u32>,
     pub rate: Option<u32>,
-    /// Значения получены из подтверждённого источника (API или STREAMINFO через декодер).
+    /// Values from a verified source (API or STREAMINFO through the decoder).
     pub confirmed: bool,
-    /// Обнаружен апсемплинг (только для проверенных локальных файлов).
+    /// Upsampling detected (only for verified local files).
     pub upsampled: bool,
 }
 
@@ -97,7 +97,7 @@ impl Quality {
     pub fn confirmed_flac(&self) -> bool {
         self.confirmed && self.flac == Some(true)
     }
-    /// Hi-Res только по проверенным данным, не по названию файла.
+    /// Hi-Res based on verified data rather than the filename.
     pub fn hires(&self) -> bool {
         self.confirmed && !self.upsampled && (self.bits.unwrap_or(0) > 16 || self.rate.unwrap_or(0) > 48_000)
     }
@@ -128,27 +128,27 @@ pub struct SearchResult {
     pub entry: Entry,
     pub title: String,
     pub artist: String,
-    /// Для треков — альбом; для релизов — трек из запроса, если он найден в треклисте.
+    /// For tracks, the album; for releases, the queried track if found in the tracklist.
     pub detail: String,
     pub date: String,
     pub country: String,
-    /// Уточнение/версия издания (разные мастеринги показываются отдельно).
+    /// Edition details or version (different masterings are shown separately).
     pub edition: String,
-    /// Страница (релиз, трек, магазин). Открывается только после проверки HTTPS и хоста.
+    /// Page (release, track, store). Open only after validating HTTPS and the host.
     pub url: Option<String>,
-    /// Прямая HTTPS-ссылка на FLAC (только подтверждённые офферы).
+    /// Direct HTTPS link to FLAC (confirmed offers only).
     pub download_url: Option<String>,
     pub release_mbid: Option<String>,
     pub isrcs: Vec<String>,
     pub quality: Quality,
     pub availability: Availability,
-    /// Совпадение с запросом 0..100.
+    /// Query match score from 0 to 100.
     pub matched: u32,
     pub versions: BTreeSet<Version>,
-    /// Релиз содержит трек и исполнителя из запроса.
+    /// The release contains the queried track and artist.
     pub contains_query_track: bool,
     pub local_path: Option<PathBuf>,
-    /// Для внешнего поиска без параметра: запрос нужно скопировать вручную.
+    /// For external searches without a query parameter, copy the query manually.
     pub copy_query: bool,
     pub license: String,
 }
@@ -187,7 +187,7 @@ impl SearchResult {
         }
     }
 
-    /// Видимые статусы.
+    /// Visible statuses.
     pub fn statuses(&self, lang: Lang) -> Vec<&'static str> {
         let mut v = vec![tr(
             lang,
@@ -213,7 +213,7 @@ impl SearchResult {
         v
     }
 
-    /// Ключ для удаления дублей (разные издания с разными MBID остаются отдельными).
+    /// Deduplication key (different editions with different MBIDs remain separate).
     pub fn dedupe_key(&self) -> String {
         format!(
             "{:?}|{}|{}",
@@ -240,7 +240,7 @@ pub struct Filters {
     pub only_confirmed: bool,
     pub min_24bit: bool,
     pub min_96k: bool,
-    /// ISO-код страны; релизы других стран скрываются (неуказанная страна и «XW» остаются).
+    /// ISO country code; hide releases from other countries, retaining unknown country and "XW".
     pub country: String,
     pub price: PriceFilter,
 }
@@ -262,7 +262,7 @@ impl Filters {
         if self.only_confirmed && !r.quality.confirmed_flac() {
             return false;
         }
-        // Пороги требуют известных значений: «не указано» не проходит строгий фильтр.
+        // Thresholds require known values; unspecified values fail strict filters.
         if self.min_24bit && r.quality.bits.is_none_or(|b| b < 24) {
             return false;
         }
@@ -298,8 +298,8 @@ fn entry_rank(r: &SearchResult) -> u8 {
     }
 }
 
-/// Порядок: плейлист → альбом/сборник с треком и исполнителем → прочие релизы → трек → магазины;
-/// внутри — подтверждённый FLAC, затем разрядность, затем частота, затем совпадение.
+/// Order: playlist → album/compilation with track and artist → other releases → track → stores;
+/// within each group: confirmed FLAC, then bit depth, sample rate, and match score.
 pub fn compare(a: &SearchResult, b: &SearchResult) -> Ordering {
     entry_rank(b)
         .cmp(&entry_rank(a))
@@ -310,7 +310,7 @@ pub fn compare(a: &SearchResult, b: &SearchResult) -> Ordering {
         .then(a.source.cmp(&b.source))
 }
 
-/// Объединить, отфильтровать, отсортировать и убрать дубли.
+/// Combine, filter, sort, and deduplicate.
 pub fn rank(mut all: Vec<SearchResult>, filters: &Filters, min_match: u32) -> Vec<SearchResult> {
     all.retain(|r| (r.entry == Entry::Store || r.matched >= min_match) && filters.accepts(r));
     all.sort_by(compare);

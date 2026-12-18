@@ -1,6 +1,6 @@
-//! Проверка импортированного файла через декодер: STREAMINFO (частота, разрядность, каналы),
-//! фактическая разрядность (нулевые младшие биты = дополнение 16→24) и признаки апсемплинга
-//! (резкий срез спектра на 22.05/24 кГц у файлов 88.2 кГц и выше). Название файла не используется.
+//! Verify an imported file through the decoder: STREAMINFO (sample rate, bit depth, channels),
+//! effective bit depth (zero low-order bits indicate 16→24 padding), and signs of upsampling
+//! (a sharp spectral cutoff at 22.05/24 kHz in files at 88.2 kHz or above). Ignore the filename.
 
 use std::path::Path;
 
@@ -16,9 +16,9 @@ pub struct VerifyReport {
     pub sample_rate: u32,
     pub declared_bits: Option<u32>,
     pub channels: usize,
-    /// Разрядность по данным (младшие биты, не равные нулю хотя бы в одном отсчёте).
+    /// Effective bit depth from the data (low-order bits nonzero in at least one sample).
     pub effective_bits: Option<u32>,
-    /// Вероятная исходная частота, если найден срез спектра.
+    /// Likely original sample rate if a spectral cutoff is found.
     pub upsampled_from: Option<u32>,
     pub analysed_secs: f64,
 }
@@ -34,7 +34,7 @@ impl VerifyReport {
     pub fn upsampled(&self) -> bool {
         self.upsampled_from.is_some()
     }
-    /// Hi-Res только по проверенным данным.
+    /// Hi-Res based only on verified data.
     pub fn hires(&self) -> bool {
         !self.upsampled() && (self.bits().unwrap_or(0) > 16 || self.sample_rate > 48_000)
     }
@@ -67,7 +67,7 @@ impl VerifyReport {
 const FFT: usize = 8192;
 const MAX_SECS: f64 = 45.0;
 
-/// Найти срез: энергия выше `cut` на десятки дБ ниже, чем в полосе перед ним.
+/// Find a cutoff: energy above `cut` is tens of dB lower than in the preceding band.
 pub fn detect_cutoff(spectrum_db: &[f32], rate: u32) -> Option<u32> {
     if rate < 88_200 {
         return None;
@@ -78,18 +78,18 @@ pub fn detect_cutoff(spectrum_db: &[f32], rate: u32) -> Option<u32> {
         if b <= a {
             return -200.0;
         }
-        // Среднее в линейной мощности.
+        // Average in linear power.
         let p: f32 = spectrum_db[a..b].iter().map(|d| 10f32.powf(d / 10.0)).sum::<f32>() / (b - a) as f32;
         10.0 * p.max(1e-30).log10()
     };
     let music = band(1_000.0, 16_000.0);
     if music < -100.0 {
-        return None; // тишина — оценивать нечего
+        return None; // silence; nothing to evaluate
     }
     for (src, cut) in [(44_100u32, 22_050.0f32), (48_000, 24_000.0)] {
         let below = band(cut - 3_000.0, cut - 600.0);
         let above = band(cut + 600.0, (cut * 1.6).min(rate as f32 / 2.0 - 500.0));
-        // Музыкальный сигнал в 19–21.5 кГц есть, а выше среза — почти ничего: «кирпичная стена».
+        // There is musical signal at 19–21.5 kHz and almost none above the cutoff: a brick wall.
         if below > music - 50.0 && above < below - 45.0 && above < music - 70.0 {
             return Some(src);
         }
@@ -177,7 +177,7 @@ mod tests {
     use super::*;
     use crate::testgen;
 
-    /// Белый шум с полосой до `cut` Гц (FIR-окно sinc) — имитация апсемплинга.
+    /// White noise band-limited to `cut` Hz (windowed-sinc FIR), simulating upsampling.
     fn band_limited_noise(rate: u32, secs: f64, cut: Option<f32>) -> Vec<f32> {
         let n = (rate as f64 * secs) as usize;
         let mut seed = 0x1234_5678u64;
@@ -216,10 +216,10 @@ mod tests {
     #[test]
     fn detects_upsampled_96k_and_padded_bits() {
         let dir = tempfile::tempdir().unwrap();
-        // 44.1 → 96 кГц: спектр обрезан на 22.05 кГц; 16 бит, дополненные до 24.
+        // 44.1 → 96 kHz: spectrum cut off at 22.05 kHz; 16 bits padded to 24.
         let up = dir.path().join("up.flac");
         let s = band_limited_noise(96_000, 2.0, Some(21_000.0));
-        // 24-битные отсчёты кратны 256 (младшие 8 бит — нули).
+        // 24-bit samples are multiples of 256 (the lowest 8 bits are zero).
         let scale = ((1i64 << 23) - 1) as f64;
         let q16: Vec<f64> = s
             .iter()
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(r.upsampled_from, Some(44_100), "{r:?}");
         assert!(!r.hires());
 
-        // Настоящие 24/96 с полным спектром.
+        // Genuine 24/96 with a full spectrum.
         let real = dir.path().join("real.flac");
         let s = band_limited_noise(96_000, 2.0, None);
         let s: Vec<f64> = s.iter().map(|x| *x as f64).collect();

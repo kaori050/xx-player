@@ -11,8 +11,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
-  # Детерминированные проверки без звуковой карты и без запросов к терминалу:
-  # вывод идёт на виртуальное устройство (поток по часам с тем же DSP), графика не опрашивается.
+  # Deterministic checks without a sound card or terminal queries:
+  # output goes to a virtual device (clock-driven stream with the same DSP); no graphics probing.
   XX_PLAYER_OUTPUT: "null"
   XX_PLAYER_NO_GRAPHICS_QUERY: "1"
 
@@ -60,7 +60,7 @@ jobs:
           "$bin" --help
           "$bin" --gen-test-media "$RUNNER_TEMP/xx-media"
           "$bin" --list-devices
-          # play / pause / seek / смена трека 44.1 → 96 кГц на виртуальном устройстве
+          # Play / pause / seek / track change from 44.1 to 96 kHz on a virtual device.
           "$bin" --check-playback \
             "$RUNNER_TEMP/xx-media/Синтетика/Низы/01 Бас 62 Гц.flac" \
             "$RUNNER_TEMP/xx-media/Синтетика/Тоны (Hi-Res)/01 Ля 440.flac"

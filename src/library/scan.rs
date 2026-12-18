@@ -1,5 +1,5 @@
-//! Сканирование папок: рекурсивный обход без циклов по симлинкам, чтение тегов через Lofty,
-//! инкрементальное обновление индекса. Работает в отдельном потоке.
+//! Folder scanning: recursive traversal without symlink cycles, tag reading via Lofty,
+//! and incremental index updates. Runs on a separate thread.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -31,7 +31,7 @@ pub struct FileEntry {
     pub size: i64,
 }
 
-/// Рекурсивный обход. Каталоги канонизируются, повторно посещённые (циклы симлинков) пропускаются.
+/// Recursive traversal. Canonicalize directories and skip previously visited ones (symlink cycles).
 pub fn walk(root: &Path) -> (Vec<FileEntry>, Vec<String>) {
     let mut files = Vec::new();
     let mut errors = Vec::new();
@@ -46,7 +46,7 @@ pub fn walk(root: &Path) -> (Vec<FileEntry>, Vec<String>) {
             }
         };
         if !visited.insert(canon) {
-            continue; // цикл или повторная ссылка
+            continue; // cycle or duplicate link
         }
         let rd = match fs::read_dir(&dir) {
             Ok(rd) => rd,
@@ -61,7 +61,7 @@ pub fn walk(root: &Path) -> (Vec<FileEntry>, Vec<String>) {
         let mut cues = Vec::new();
         for e in entries {
             let p = e.path();
-            // metadata() следует по симлинкам.
+            // metadata() follows symlinks.
             let md = match fs::metadata(&p) {
                 Ok(m) => m,
                 Err(err) => {
@@ -96,7 +96,7 @@ pub fn walk(root: &Path) -> (Vec<FileEntry>, Vec<String>) {
                     continue;
                 }
             };
-            // Сопоставляем только уже найденные FLAC в той же папке.
+            // Match only FLAC files already found in the same folder.
             let target = sheet.file_stem();
             let index = files[first..]
                 .iter()
@@ -122,8 +122,8 @@ fn parse_rg(s: &str) -> Option<f32> {
     s.split_whitespace().next()?.trim_end_matches("dB").parse::<f32>().ok()
 }
 
-/// Прочитать метаданные трека. Теги — Lofty; если Lofty не справился, но Symphonia
-/// открывает файл — индексируем с именем файла.
+/// Read track metadata. Read tags with Lofty; if Lofty fails but Symphonia
+/// can open the file, index it using the filename.
 pub fn read_track(path: &Path) -> Result<Track> {
     let stem = path
         .file_stem()
@@ -196,7 +196,7 @@ pub fn read_track(path: &Path) -> Result<Track> {
     }
 }
 
-/// Инкрементальное сканирование одного корня.
+/// Incremental scanning of a single root.
 pub fn scan_root(lib: &mut Library, root: &Root, mut progress: impl FnMut(usize, usize)) -> Result<ScanReport> {
     let mut report = ScanReport {
         root: root.path.clone(),
@@ -228,7 +228,7 @@ pub fn scan_root(lib: &mut Library, root: &Root, mut progress: impl FnMut(usize,
         if i % 25 == 0 {
             progress(i, total);
         }
-        // Обновление текста или границ CUE меняет индекс, даже если сам FLAC остался прежним.
+        // Updating lyrics or CUE boundaries changes the index even if the FLAC itself is unchanged.
         let (stamp, keys) = if let Some(sheet) = &f.cue {
             use std::hash::{Hash, Hasher};
             let mut hash = std::hash::DefaultHasher::new();
@@ -342,7 +342,7 @@ pub enum ScanEvent {
     BatchFinished(usize),
 }
 
-/// Фоновый сканер со своим соединением с базой.
+/// Background scanner with its own database connection.
 pub struct Scanner {
     pub tx: Sender<ScanJob>,
     pub events: Receiver<ScanEvent>,
@@ -369,14 +369,14 @@ impl Scanner {
                     };
                     etx.send(event).is_ok()
                 };
-                // Сначала отдать сохранённую медиатеку, даже если диск сейчас недоступен.
+                // Return the saved library first, even if the drive is currently unavailable.
                 if load_index && !publish(&lib) {
                     return;
                 }
                 while let Ok(job) = rx.recv() {
                     let ScanJob::Roots(mut roots) = job;
                     let mut job_count = 1;
-                    // Склеиваем накопившиеся задания.
+                    // Coalesce pending scan jobs.
                     while let Ok(ScanJob::Roots(more)) = rx.try_recv() {
                         job_count += 1;
                         roots.extend(more);
@@ -477,7 +477,7 @@ mod tests {
         assert_eq!(t.sample_rate, 96_000);
         assert_eq!(t.rg_track_db, Some(-3.5));
 
-        // Повторный скан ничего не меняет; удалённый файл исчезает из индекса.
+        // Rescanning changes nothing; a deleted file disappears from the index.
         let r2 = scan_root(&mut lib, &root, |_, _| {}).unwrap();
         assert_eq!(r2.unchanged, 8);
         fs::remove_file(&t.path).unwrap();

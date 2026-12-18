@@ -1,4 +1,4 @@
-//! Медиатека: индекс в SQLite (bundled), корни, треки, плейлисты.
+//! Music library: SQLite index (bundled), roots, tracks, playlists.
 
 pub mod cue;
 pub mod import;
@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::config::LibraryFilter;
 
-/// Небольшие файлы разметки альбомов и текстов, в том числе старые русские издания.
+/// Small album and lyrics sidecar files, including older Russian releases.
 fn sidecar_text(path: &Path) -> Result<String> {
     use std::io::Read;
     const LIMIT: u64 = 2 * 1024 * 1024;
@@ -82,7 +82,7 @@ impl Track {
     pub fn is_flac(&self) -> bool {
         self.codec.eq_ignore_ascii_case("flac")
     }
-    /// Hi-Res по метаданным файла: ≥24 бит или частота выше 48 кГц.
+    /// Hi-Res according to file metadata: ≥24 bits or a sample rate above 48 kHz.
     pub fn is_hires(&self) -> bool {
         self.bits >= 24 || self.sample_rate > 48_000
     }
@@ -227,7 +227,7 @@ impl Library {
         if !canon.is_dir() {
             anyhow::bail!("это не папка: {}", canon.display());
         }
-        // Вложенные корни приводят к дублям: запрещаем.
+        // Reject nested roots because they cause duplicate entries.
         for r in self.roots()? {
             if canon.starts_with(&r.path) || r.path.starts_with(&canon) {
                 if canon == r.path {
@@ -244,7 +244,7 @@ impl Library {
         })
     }
 
-    /// Удаление корня удаляет и его треки из индекса (ON DELETE CASCADE).
+    /// Removing a root also removes its tracks from the index (ON DELETE CASCADE).
     pub fn remove_root(&self, id: i64) -> Result<()> {
         self.conn.execute("PRAGMA foreign_keys = ON", [])?;
         self.conn
@@ -253,7 +253,7 @@ impl Library {
         Ok(())
     }
 
-    /// Достаточно найти 257-ю строку, полный COUNT на старте не нужен.
+    /// Locating the 257th row is enough; a full COUNT at startup is unnecessary.
     pub fn large_index(&self) -> Result<bool> {
         Ok(self
             .conn
@@ -359,7 +359,7 @@ impl Library {
 }
 
 pub fn sort_tracks(v: &mut [Track]) {
-    // Нормализуем регистр один раз на трек, сохраняя порядок дисков и путей.
+    // Normalize case once per track while preserving disc and path ordering.
     v.sort_by_cached_key(|t| {
         (
             t.group_artist().to_lowercase(),

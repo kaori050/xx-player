@@ -1,4 +1,4 @@
-//! Сохранение и восстановление сессии: очередь, текущий трек, позиция, режимы.
+//! Save and restore the session: queue, current track, position, and modes.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};

@@ -1,5 +1,5 @@
-//! TUI: цикл событий. Терминал восстанавливается при выходе, ошибке и панике
-//! (`ratatui::init` ставит panic hook, `restore` вызывается в любом случае).
+//! TUI event loop. Restore the terminal on exit, error, or panic
+//! (`ratatui::init` installs a panic hook; `restore` is called in all cases).
 
 #[cfg(test)]
 mod acceptance;
@@ -62,13 +62,13 @@ fn poll_interval(app: &App, animated: bool, input: bool) -> Duration {
     {
         Duration::from_millis(50)
     } else {
-        // poll просыпается сразу при вводе. Таймаут нужен для сообщений фоновых потоков.
+        // poll wakes immediately on input. The timeout is needed for background thread messages.
         Duration::from_millis(250)
     }
 }
 
-/// Полная очистка без `Terminal::clear` (тот читает позицию курсора и падает, если терминал
-/// не ответил вовремя): стереть экран, затем пустой кадр — следующий кадр перерисуется целиком.
+/// Fully clear the terminal without `Terminal::clear` (it reads the cursor position and fails if
+/// the terminal does not respond in time). Clear the screen, then draw an empty frame to force a full redraw.
 fn hard_clear(terminal: &mut ratatui::DefaultTerminal) {
     use ratatui::backend::{Backend, ClearType};
     let _ = terminal.backend_mut().clear_region(ClearType::All);
@@ -100,7 +100,7 @@ impl Drop for MouseCapture {
 
 pub fn run(app: &mut App) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
-    // Возможности графики и размер ячейки — до чтения событий из stdin.
+    // Detect graphics capabilities and cell size before reading events from stdin.
     app.art = art::Art::new(art::Art::detect());
     let mut last_screen = app.screen.clone();
     let mut input = true;
@@ -119,7 +119,7 @@ pub fn run(app: &mut App) -> Result<()> {
             #[cfg(windows)]
             let changed = system_media::tick(&mut media, app) || changed;
             let animated = animating(app);
-            // Смена экрана/оформления: убрать графику (Sixel/Kitty/iTerm2 остаются в ячейках).
+            // On screen or layout changes, remove graphics (Sixel/Kitty/iTerm2 images persist in cells).
             if app.screen != last_screen || app.needs_clear {
                 last_screen = app.screen.clone();
                 app.needs_clear = false;
@@ -127,7 +127,7 @@ pub fn run(app: &mut App) -> Result<()> {
                 hard_clear(&mut terminal);
                 input = true;
             }
-            // Последний кадр завершает затухание обложки, индикаторов и спектра.
+            // The final frame completes the fade-out of the cover, meters, and spectrum.
             if input || changed || animated || was_animated {
                 terminal.draw(|f| draw::draw(f, app))?;
                 app.diagnostics.frame(frame_start.elapsed());
@@ -136,7 +136,7 @@ pub fn run(app: &mut App) -> Result<()> {
             let frame = poll_interval(app, animated, input).saturating_sub(frame_start.elapsed());
             input = false;
             if event::poll(frame)? {
-                // Обрабатываем все накопившиеся события до следующей отрисовки.
+                // Process all pending events before drawing the next frame.
                 loop {
                     match event::read()? {
                         Event::Key(k) => {

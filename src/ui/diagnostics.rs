@@ -1,5 +1,5 @@
-//! Измерения выполняются в UI. Аудиопоток только отдаёт наблюдателя
-//! при открытии устройства и смене активного кольцевого буфера.
+//! Measurements run in the UI. The audio thread only provides an observer
+//! when opening the device and switching the active ring buffer.
 use std::time::{Duration, Instant};
 
 use ringbuf::traits::Observer;
@@ -47,7 +47,7 @@ impl Diagnostics {
     }
 
     pub fn open(&mut self) {
-        // Сохранить нагрузку главного экрана до перехода на редкую перерисовку.
+        // Preserve main screen load measurements before switching to infrequent redraws.
         if self.start.elapsed() >= Duration::from_millis(250) || self.current.is_none() {
             self.sample();
         } else {
@@ -87,7 +87,7 @@ impl Diagnostics {
         self.reset(cpu);
     }
 
-    /// Запас PCM и полная ёмкость в миллисекундах на частоте выхода.
+    /// Buffered PCM and total capacity in milliseconds at the output sample rate.
     pub fn buffer_ms(&self, out: &OutputInfo) -> Option<(f64, f64)> {
         let ring = self.buffer.as_ref()?;
         let cap = ring.capacity().get();
@@ -100,13 +100,13 @@ impl Diagnostics {
     }
 }
 
-// Сумма времени всех потоков процесса, 100% = одно логическое ядро.
+// Total CPU time across all process threads; 100% equals one logical core.
 #[cfg(windows)]
 fn process_time() -> Option<f64> {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
     let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
-    // SAFETY: псевдодескриптор текущего процесса, четыре независимых выходных поля.
+    // SAFETY: current-process pseudohandle and four independent output fields.
     unsafe {
         GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user).ok()?;
     }
@@ -117,7 +117,7 @@ fn process_time() -> Option<f64> {
 #[cfg(unix)]
 fn process_time() -> Option<f64> {
     let mut usage = std::mem::MaybeUninit::uninit();
-    // SAFETY: читаем rusage только при успешном заполнении структуры системой.
+    // SAFETY: read rusage only after the system successfully fills the structure.
     let usage = unsafe {
         if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
             return None;

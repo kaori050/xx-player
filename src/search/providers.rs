@@ -1,4 +1,4 @@
-//! Адаптеры источников. Разбор отделён от сети — адаптеры тестируются на фикстурах.
+//! Source adapters. Parsing is separate from network access so adapters can be tested with fixtures.
 
 use std::path::PathBuf;
 
@@ -13,7 +13,7 @@ pub const PAGE: u32 = 10;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Query {
     pub text: String,
-    /// Из «Исполнитель - Название» (если есть разделитель).
+    /// Parse from "Artist - Title" if the separator is present.
     pub artist: String,
     pub title: String,
 }
@@ -46,7 +46,7 @@ impl Query {
         }
     }
 
-    /// Совпадение без явного исполнителя: свободный текст сравнивается с «исполнитель + название».
+    /// Match without an explicit artist: compare free text against "artist + title".
     pub fn score(&self, artist: &str, title: &str, isrcs: &[String]) -> u32 {
         if self.artist.is_empty() {
             let combined = format!("{artist} {title}");
@@ -81,7 +81,7 @@ impl Query {
     }
 }
 
-// ------------------------------------------------------------------ медиатека
+// ------------------------------------------------------------------ library
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalTrack {
@@ -92,7 +92,7 @@ pub struct LocalTrack {
     pub codec: String,
     pub bits: u32,
     pub rate: u32,
-    /// Значения проверены декодером (`library::verify`).
+    /// Values verified by the decoder (`library::verify`).
     pub verified: bool,
     pub upsampled: bool,
 }
@@ -119,7 +119,7 @@ pub fn local(q: &Query, tracks: &[LocalTrack]) -> Vec<SearchResult> {
                 r.availability = Availability::Local;
                 r.matched = m;
                 r.versions = matching::versions(&t.title);
-                // Формат/разрядность из сканера (Lofty + Symphonia); Hi-Res — только после проверки.
+                // Format and bit depth come from the scanner (Lofty + Symphonia); Hi-Res requires verification.
                 r.quality = Quality {
                     flac: Some(t.codec.eq_ignore_ascii_case("flac")),
                     bits: (t.bits > 0).then_some(t.bits),
@@ -178,7 +178,7 @@ pub fn release_result(q: &Query, r: &MbRelease) -> SearchResult {
     x
 }
 
-/// Релизы из поиска записей: альбомы и сборники, содержащие трек из запроса.
+/// Releases from recording search: albums and compilations containing the queried track.
 pub fn releases_from_recordings(q: &Query, recs: &[MbRecording]) -> Vec<SearchResult> {
     let mut out = vec![];
     for rec in recs {
@@ -235,8 +235,8 @@ fn source_for_url(url: &str) -> Source {
     }
 }
 
-/// Ссылки магазинов из отношений URL релиза («purchase for download», «free download»).
-/// Это достоверные связи из метаданных, но формат/качество в них не указаны.
+/// Store links from release URL relationships ("purchase for download", "free download").
+/// These are reliable metadata relationships, but they do not specify format or quality.
 pub fn release_links(q: &Query, d: &MbReleaseDetail) -> Vec<SearchResult> {
     let contains = d.tracks.iter().any(|t| {
         let s = q.score(&t.artist, &t.title, &t.isrcs);
@@ -292,8 +292,8 @@ pub fn mb_recordings(http: &Http, q: &Query, page: u32) -> Result<Vec<MbRecordin
 
 // ------------------------------------------------------------------ Jamendo
 
-/// Только треки с разрешённой загрузкой и непустой HTTPS-ссылкой (формат FLAC запрошен
-/// документированным параметром `audiodlformat=flac`). Разрядность/частота API не сообщает.
+/// Only tracks that allow downloads and have a nonempty HTTPS link (FLAC requested
+/// with the documented `audiodlformat=flac` parameter). The API does not provide bit depth or sample rate.
 pub fn jamendo_results(q: &Query, tracks: &[jamendo::JamendoTrack]) -> Vec<SearchResult> {
     tracks
         .iter()
@@ -333,19 +333,19 @@ pub fn jamendo(http: &Http, client_id: &str, q: &Query, page: u32) -> Result<Vec
     Ok(jamendo_results(q, &tracks))
 }
 
-// ------------------------------------------------------------------ магазины (переход в браузер)
+// ------------------------------------------------------------------ stores (open in browser)
 
 pub struct Store {
     pub source: Source,
-    /// Проверенный шаблон поиска с параметром (`{q}` — запрос). `None` — проверенного нет.
+    /// Verified search URL template (`{q}` is the query). `None` means no verified template.
     pub search: fn(country: &str) -> Option<String>,
-    /// Страница каталога, если поиска с параметром нет.
+    /// Catalog page if parameterized search is unavailable.
     pub catalog: &'static str,
 }
 
 fn qobuz_search(country: &str) -> Option<String> {
-    // Проверено в браузере (2026-12-05): /fr-fr/ и /de-de/search?q=… отдают результаты.
-    // Остальные витрины не проверены → каталог + копирование запроса.
+    // Verified in a browser (2026-12-05): /fr-fr/ and /de-de/search?q=… return results.
+    // Other storefronts are unverified; use the catalog and copy the query.
     match country {
         "FR" => Some("https://www.qobuz.com/fr-fr/search?q={q}".into()),
         "DE" => Some("https://www.qobuz.com/de-de/search?q={q}".into()),
@@ -353,11 +353,11 @@ fn qobuz_search(country: &str) -> Option<String> {
     }
 }
 fn bandcamp_search(_: &str) -> Option<String> {
-    // Проверено в браузере: после проверки клиента bandcamp.com/search?q=… показывает результаты.
+    // Verified in a browser: bandcamp.com/search?q=… shows results after client verification.
     Some("https://bandcamp.com/search?q={q}".into())
 }
 fn nativedsd_search(_: &str) -> Option<String> {
-    // Проверено в браузере: поиск Shopify с type=product.
+    // Verified in a browser: Shopify search with type=product.
     Some("https://www.nativedsd.com/search?type=product&q={q}".into())
 }
 fn none_search(_: &str) -> Option<String> {
@@ -375,13 +375,13 @@ pub const STORES: &[Store] = &[
         search: bandcamp_search,
         catalog: "https://bandcamp.com/",
     },
-    // HDtracks — каталог на JS, `/search?q=` отвечает 404.
+    // HDtracks is a JavaScript catalog; `/search?q=` returns 404.
     Store {
         source: Source::HdTracks,
         search: none_search,
         catalog: "https://www.hdtracks.com/",
     },
-    // Без параметра — раздел FLAC-загрузок.
+    // Without a query parameter, use the FLAC downloads section.
     Store {
         source: Source::NativeDsd,
         search: nativedsd_search,
@@ -434,7 +434,7 @@ mod tests {
         all.extend(recording_results(&q, &recs));
         let det = musicbrainz::parse_release_detail(&fixture("mb_release_detail_compilation.json"));
         let links = release_links(&q, &det);
-        // Qobuz (покупка) и Bandcamp (бесплатно); стриминг и чужой хост отброшены.
+        // Qobuz (purchase) and Bandcamp (free); streaming links and unrelated hosts are excluded.
         assert_eq!(links.len(), 2);
         assert!(links.iter().all(|l| l.contains_query_track));
         assert_eq!(links[0].source, Source::Qobuz);
@@ -454,7 +454,7 @@ mod tests {
             40,
         );
         assert!(ranked[0].entry != Entry::Track && ranked[0].contains_query_track);
-        // Живая версия не выдаётся как совпадение со студийной.
+        // A live version is not returned as a studio recording match.
         let live = ranked
             .iter()
             .find(|r| r.entry == Entry::Track && r.title.contains("Live"));

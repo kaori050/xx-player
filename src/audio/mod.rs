@@ -1,8 +1,8 @@
-//! Аудиодвижок: отдельный поток декодирования, ресемплинга и управления устройством.
+//! Audio engine: dedicated thread for decoding, resampling, and device management.
 //!
-//! Поток интерфейса общается с движком командами (`Command`) и получает события
-//! (`EngineEvent`). DSP выполняется в callback устройства (`dsp::CallbackState`),
-//! поэтому изменения EQ и громкости слышны сразу, а не после опустошения очереди.
+//! The UI thread communicates with the engine through commands (`Command`) and receives events
+//! (`EngineEvent`). DSP runs in the device callback (`dsp::CallbackState`),
+//! so EQ and volume changes are audible immediately, without waiting for the queue to drain.
 
 mod adpcm_wave;
 pub mod autoeq;
@@ -57,7 +57,7 @@ pub enum Command {
     Seek(f64),
     SeekBy(f64),
     Stop,
-    /// Сменить устройство (`None` — по умолчанию). Текущий трек продолжается с той же позиции.
+    /// Switch device (`None` selects the default). The current track continues at the same position.
     SetDevice {
         device: Option<String>,
         revision: u64,
@@ -74,7 +74,7 @@ pub enum Command {
 pub type PlaybackBuffer = ringbuf::wrap::Obs<Arc<HeapRb<f32>>>;
 
 pub enum EngineEvent {
-    /// Только наблюдение: UI не забирает звук и не меняет работу callback.
+    /// Observation only: the UI neither consumes audio nor changes callback behavior.
     PlaybackBuffer(Option<PlaybackBuffer>),
     OutputLost {
         path: PathBuf,
@@ -90,7 +90,7 @@ pub enum EngineEvent {
         path: Option<PathBuf>,
         message: String,
     },
-    /// Новый поток устройства: отдаём потребителя копии для анализатора.
+    /// New device stream: provide the consumer of the audio copy for the analyzer.
     AnalysisRing(HeapCons<f32>),
     #[cfg(windows)]
     Notice(String),
@@ -206,7 +206,7 @@ impl Resamp {
                 if !finish || self.emitted >= total {
                     break;
                 }
-                // Вывести хвост фильтра, не добавляя тишину последнего FFT-блока.
+                // Output the filter tail without adding silence from the final FFT block.
                 self.input.resize(need * ch, 0.0);
             }
             let inp = InterleavedSlice::new(&self.input[..need * ch], ch, need).map_err(|e| anyhow!("{e:?}"))?;
@@ -236,7 +236,7 @@ impl Resamp {
     }
 }
 
-/// Отобразить каналы исходника в каналы устройства.
+/// Map source channels to device channels.
 pub fn map_channels(src: &[f32], src_ch: usize, dst_ch: usize, out: &mut Vec<f32>) {
     let frames = src.len() / src_ch.max(1);
     out.reserve(frames * dst_ch);
@@ -331,7 +331,7 @@ impl Engine {
 
     fn run(mut self, rx: Receiver<Command>) {
         loop {
-            // Команды будят recv_timeout сразу. На паузе достаточно проверять устройство.
+            // Commands wake recv_timeout immediately. While paused, only device checks are needed.
             let timeout = if self.dec.is_none() || self.shared.paused.load(Ordering::Relaxed) {
                 Duration::from_millis(250)
             } else if self.draining && self.preload.path.is_none() {
@@ -436,7 +436,7 @@ impl Engine {
             Command::SetBitPerfect(enabled) => {
                 if self.bit_perfect != enabled {
                     self.bit_perfect = enabled;
-                    // При включении не переходим на полную громкость посреди трека.
+                    // Do not jump to full volume in the middle of a track when enabled.
                     self.reopen(enabled || self.shared.paused.load(Ordering::Relaxed));
                 }
             }
@@ -457,7 +457,7 @@ impl Engine {
             self.reopen(false);
             return;
         }
-        // Даём callback завершить плавное затухание, затем освобождаем устройство.
+        // Let the callback finish fading out, then release the device.
         self.release_at =
             (p && self.use_exclusive() && self.out.as_ref().is_some_and(|o| o.info.access == Access::Exclusive))
                 .then(|| Instant::now() + Duration::from_millis(100));
@@ -490,7 +490,7 @@ impl Engine {
         });
     }
 
-    /// Сбросить старый PCM: очередь, хвост ресемплера, ожидающие данные.
+    /// Flush old PCM: queue, resampler tail, and pending data.
     fn flush(&mut self, base_pos: f64) {
         self.drain_until = None;
         self.pending.clear();
@@ -502,7 +502,7 @@ impl Engine {
         self.shared.frames_played.store(0, Ordering::Relaxed);
         let flush_id = self.shared.flush_gen.fetch_add(1, Ordering::AcqRel) + 1;
         if self.out.is_some() {
-            // Ждём, пока callback подтвердит сброс, иначе новые данные могут быть выброшены.
+            // Wait for the callback to acknowledge the flush so new data is not discarded.
             let t0 = Instant::now();
             while self.shared.flush_ack.load(Ordering::Acquire) < flush_id && t0.elapsed() < Duration::from_millis(250)
             {
@@ -648,7 +648,7 @@ impl Engine {
         fixed_rate: bool,
         start: impl FnOnce(CallbackState) -> Result<(output::Sink, OutputInfo)>,
     ) -> Result<()> {
-        // ~0.75 с буфера.
+        // ~0.75 seconds of buffering.
         let cap = (rate as usize * 3 / 4).max((1 << 14) / channels) * channels;
         let (prod, cons) = HeapRb::<f32>::new(cap).split();
         let (spare, spare_cons) = HeapRb::<f32>::new(cap).split();
@@ -700,7 +700,7 @@ impl Engine {
         };
         let src_rate = dec.info.sample_rate;
         let src_ch = dec.info.channels;
-        // Восстановление сессии на паузе не должно захватывать звуковую карту.
+        // Restoring a paused session must not acquire the sound card.
         if paused
             && (self.exact_output()
                 || (self.exclusive && output::backend_for(self.device_pref.as_deref()) == output::Backend::Cpal))
@@ -899,7 +899,7 @@ impl Engine {
         }
     }
 
-    // Разрешаем переход только после записи последнего сэмпла текущего трека.
+    // Allow the transition only after writing the last sample of the current track.
     fn stage_next(&mut self) {
         self.preload.poll();
         if !self.draining
@@ -920,8 +920,8 @@ impl Engine {
         if out.prod.occupied_len() > 0 || self.shared.paused.load(Ordering::Relaxed) {
             return;
         }
-        // WASAPI мог только что забрать последний блок. При смене формата или
-        // остановке даём обоим буферам устройства доиграть перед закрытием.
+        // WASAPI may have just consumed the last block. On a format change or stop,
+        // let both device buffers finish playing before closing.
         if self.exact_output() {
             let callbacks = self.shared.callbacks.load(Ordering::Acquire);
             if callbacks < *self.drain_until.get_or_insert(callbacks + 2) {
@@ -931,7 +931,7 @@ impl Engine {
         let Some(from) = self.path.clone() else { return };
         self.ended_sent = true;
         if let Some(next) = &self.preload.ready {
-            // Другая родная частота: открываем выход из движка, не дожидаясь кадра TUI.
+            // Different native sample rate: open the output from the engine without waiting for a TUI frame.
             let path = next.path.clone();
             self.shared.pre_gain_db.store(self.shared.next_gain_db.load());
             match self.open_track(&path, 0.0, false) {
@@ -952,7 +952,7 @@ impl Engine {
     fn cancel_boundary(&mut self) {
         let state = &self.shared.boundary;
         let _ = state.compare_exchange(dsp::READY, dsp::DISCARD, Ordering::AcqRel, Ordering::Acquire);
-        // Если callback уже забрал буфер, сначала синхронизируем декодер с ним.
+        // If the callback has already consumed the buffer, synchronize the decoder with it first.
         while state.load(Ordering::Acquire) == dsp::SWITCHING {
             std::thread::yield_now();
         }
@@ -1006,12 +1006,12 @@ impl Engine {
         }
         let out_ch = out.channels;
         for _ in 0..64 {
-            // Сначала дописываем то, что не влезло в прошлый раз.
+            // Write any data that did not fit last time first.
             if self.pending_off < self.pending.len() {
                 let n = out.prod.push_slice(&self.pending[self.pending_off..]);
                 self.pending_off += n;
                 if self.pending_off < self.pending.len() {
-                    return Ok(()); // очередь полна
+                    return Ok(()); // queue is full
                 }
                 self.pending.clear();
                 self.pending_off = 0;
@@ -1224,7 +1224,7 @@ mod tests {
         r.process(&[], &mut out, true).unwrap();
         let n = out.len() as f64;
         assert_eq!(n, 48_000.0);
-        // Подсчёт пересечений нуля в установившейся части ≈ 2·1000 в секунду.
+        // Zero-crossing count in the steady-state section is approximately 2·1000 per second.
         let mid = &out[4800..43_200];
         let zc = mid.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f64;
         let secs = mid.len() as f64 / 48_000.0;

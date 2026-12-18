@@ -1,6 +1,6 @@
-//! Визуализатор спектра: только рисует, звук не меняет.
-//! FFT с окном Hann, логарифмические полосы, ограничение частоты кадров,
-//! плавное отпускание столбцов. Отдельно — генератор деморежима (без звука).
+//! Spectrum visualizer: renders the display without changing the sound.
+//! FFT with a Hann window, logarithmic bands, frame-rate limiting,
+//! and smooth bar decay. Includes a separate silent demo generator.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,7 +76,7 @@ impl Analyzer {
         self.fresh = 0;
     }
 
-    /// Логарифмические границы полос.
+    /// Logarithmic band boundaries.
     pub fn band_edges(sample_rate: u32, bands: usize) -> Vec<f32> {
         let lo = 40.0f32;
         let hi = (sample_rate as f32 * 0.5 * 0.95).min(18_000.0).max(lo * 2.0);
@@ -85,7 +85,7 @@ impl Analyzer {
             .collect()
     }
 
-    /// Текущие уровни полос 0..1 без сглаживания.
+    /// Current unsmoothed band levels from 0 to 1.
     pub fn compute(&mut self, sample_rate: u32, bands: usize) -> Vec<f32> {
         let n = FFT_SIZE;
         for i in 0..n {
@@ -113,7 +113,7 @@ impl Analyzer {
             .collect()
     }
 
-    /// Обновить столбцы. `active == false` (пауза/нет данных) — столбцы затухают.
+    /// Update bars. When `active == false` (paused or no data), bars decay.
     pub fn update(&mut self, sample_rate: u32, bands: usize, dt: f32, active: bool, reduce_motion: bool) -> &[f32] {
         if self.bars.len() != bands {
             self.bars = vec![0.0; bands];
@@ -325,7 +325,7 @@ fn analyze_waveform(path: &Path, cancel: &AtomicBool) -> anyhow::Result<TrackWav
     })
 }
 
-/// Деморежим: декоративная анимация без файла и без звука.
+/// Demo mode: decorative animation without a file or audio.
 pub fn demo_bars(t: f64, bands: usize, reduce_motion: bool) -> Vec<f32> {
     let speed = if reduce_motion { 0.35 } else { 1.0 };
     let t = t * speed;

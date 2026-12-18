@@ -1,6 +1,6 @@
-//! Обложки. Порядок: ручной выбор → теги → `cover.*`/`folder.*` рядом с треком → кэш
-//! по релизу → (если включено) MusicBrainz + Cover Art Archive. Аудиофайлы не изменяются.
-//! Загрузка идёт в фоновом потоке; устаревшие запросы (сменился трек) отбрасываются.
+//! Cover art priority: manual selection → tags → `cover.*`/`folder.*` alongside the track → release cache
+//! → MusicBrainz + Cover Art Archive (if enabled). Audio files remain unchanged.
+//! Downloads run in a background thread; stale requests are discarded when the track changes.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::net::{self, Http, coverart, musicbrainz};
 use crate::search::matching;
 
-/// Размер, до которого уменьшается обложка в памяти.
+/// Cover art size after downscaling in memory.
 pub const COVER_PX: u32 = 512;
-/// Лимиты декодирования: размер сторон и число пикселей.
+/// Decoding limits for image dimensions and pixel count.
 pub const MAX_SIDE: u32 = 10_000;
 pub const MAX_PIXELS: u64 = 40_000_000;
 
@@ -56,22 +56,22 @@ pub struct CoverResult {
     pub message: Option<String>,
 }
 
-/// Сохранённый выбор пользователя / найденное соответствие альбом → релиз.
+/// Saved user selection or resolved album-to-release mapping.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Choice {
     Release(String),
     File(PathBuf),
-    /// Пользователь выбрал «без обложки» (заглушка).
+    /// The user selected "no cover" (placeholder).
     Placeholder,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Choices {
-    /// Ручной выбор: приоритет над всем.
+    /// Manual selection takes precedence over everything.
     #[serde(default)]
     pub manual: BTreeMap<String, Choice>,
-    /// Автоматически найденные релизы (однозначное совпадение).
+    /// Automatically found releases with an unambiguous match.
     #[serde(default)]
     pub auto: BTreeMap<String, String>,
 }
@@ -94,7 +94,7 @@ pub fn album_key(artist: &str, album: &str) -> String {
     format!("{}|{}", matching::normalize(artist), matching::normalize(album))
 }
 
-/// Безопасное декодирование: лимиты размера и памяти, уменьшение до `COVER_PX`.
+/// Bound image dimensions and memory during decoding, then downscale to `COVER_PX`.
 pub fn decode_limited(bytes: &[u8]) -> Option<RgbaImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = Limits::default();
@@ -149,8 +149,8 @@ impl FileStamp {
 type Image = Arc<RgbaImage>;
 type TagResult = (Option<Image>, Option<String>);
 
-/// Один владелец в потоке обложек. Ключ по содержимому объединяет одинаковые
-/// картинки из разных FLAC, а метки файлов экономят повторное чтение тегов.
+/// A single owner in the cover art thread. Content keys deduplicate identical
+/// images from different FLAC files, and file stamps avoid rereading tags.
 #[derive(Default)]
 struct Decoded {
     hash: RandomState,
@@ -332,7 +332,7 @@ impl CoverService {
                     limit: cache_limit,
                 };
                 while let Ok(mut cmd) = rx.recv() {
-                    // Склеиваем очередь: из нескольких Load выполняем только последний.
+                    // Coalesce queued requests: only execute the newest Load.
                     while let Ok(next) = rx.try_recv() {
                         if let CoverCommand::Load(_) = cmd {
                             if !matches!(next, CoverCommand::Load(_)) {
@@ -460,7 +460,7 @@ impl Worker {
             r.source = src;
             r
         };
-        // 1. Ручной выбор.
+        // 1. Manual selection.
         match self.choices.manual.get(&key).cloned() {
             Some(Choice::File(p)) => {
                 if let Some(img) = self.decoded.file(&p) {
@@ -486,7 +486,7 @@ impl Worker {
             Some(Choice::Placeholder) => return res,
             None => {}
         }
-        // 2. Теги, 3. файл рядом.
+        // 2. Tags, 3. adjacent file.
         let (tag_img, tag_mbid) = from_tags(&job.track, &mut self.decoded);
         if let Some(img) = tag_img {
             return done(res, img, CoverSource::Tag);
@@ -494,14 +494,14 @@ impl Worker {
         if let Some(img) = from_folder(&job.track, &mut self.decoded) {
             return done(res, img, CoverSource::Folder);
         }
-        // 4. Кэш по релизу (MBID из тегов или найденный ранее).
+        // 4. Release cache (MBID from tags or a prior lookup).
         let known = tag_mbid.clone().or_else(|| self.choices.auto.get(&key).cloned());
         if let Some(m) = &known
             && let Some(img) = self.cached(m)
         {
             return done(res, img, CoverSource::Cache);
         }
-        // 5. Сеть.
+        // 5. Network.
         if !job.online || job.album.trim().is_empty() || self.stale(job.generation) {
             return res;
         }
@@ -550,7 +550,7 @@ impl Worker {
     }
 }
 
-/// Выбор релиза: однозначное совпадение возвращается как лучший; несколько равных — только кандидаты.
+/// Release selection: return an unambiguous winner; return only candidates when multiple matches tie.
 pub fn pick_release(
     artist: &str,
     album: &str,
@@ -632,7 +632,7 @@ mod tests {
 
     #[test]
     fn limits_reject_oversized_image_header() {
-        // PNG-заголовок с 50000×50000 — отказ без выделения памяти.
+        // A 50000×50000 PNG header is rejected without allocating image memory.
         let mut png = Vec::new();
         png.extend_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
         png.extend_from_slice(&50_000u32.to_be_bytes());
@@ -655,11 +655,11 @@ mod tests {
     #[test]
     fn release_choice_ambiguity() {
         let list = musicbrainz::parse_release_search(&crate::net::fixture("mb_release_search.json"));
-        // Два релиза «Kind of Blue» с близким score → неоднозначно, кандидаты показываются.
+        // Two "Kind of Blue" releases with similar scores are ambiguous; show the candidates.
         let (best, c) = pick_release("Miles Davis", "Kind of Blue", &list);
         assert!(best.is_none());
         assert_eq!(c.len(), 2);
-        // Неправильный исполнитель — кандидатов нет.
+        // Wrong artist: no candidates.
         let (best, c) = pick_release("Someone Else", "Kind of Blue", &list);
         assert!(best.is_none() && c.is_empty());
         let (best, _) = pick_release("Various Artists", "Jazz Masters", &list);
@@ -687,7 +687,7 @@ mod tests {
         let r = service.results.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(r.source, CoverSource::Folder);
         assert_eq!(std::fs::read(&track).unwrap(), before, "аудиофайл не должен меняться");
-        // Ручной выбор «заглушка» имеет приоритет.
+        // Manual placeholder selection takes precedence.
         service.send(CoverCommand::ChoosePlaceholder {
             album_key: album_key("A", "B"),
         });

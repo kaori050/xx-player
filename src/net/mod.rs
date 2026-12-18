@@ -1,5 +1,5 @@
-//! Сетевой слой: только HTTPS, проверка хостов на каждом редиректе, таймауты, лимит размера
-//! ответа, лимит частоты по хосту, дисковый кэш JSON. Вызывается только из фоновых потоков.
+//! Network layer: HTTPS only, host validation on every redirect, timeouts, response size
+//! limit, per-host rate limiting, and on-disk JSON cache. Called only from background threads.
 
 pub mod coverart;
 pub mod jamendo;
@@ -14,18 +14,18 @@ use anyhow::{Result, anyhow, bail};
 
 pub const APP_NAME: &str = "XXPlayer";
 const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
-/// Контакт по умолчанию, если пользователь не указал свой (MusicBrainz просит контакт в User-Agent).
+/// Default contact when the user has not supplied one (MusicBrainz requests a contact in the User-Agent).
 pub const DEFAULT_CONTACT: &str = "https://musicbrainz.org/doc/XX_Player_local_build";
 
 pub fn user_agent(contact: &str) -> String {
     let c = contact.trim();
     let c = if c.is_empty() { DEFAULT_CONTACT } else { c };
-    // Заголовок не должен содержать управляющих символов.
+    // The header must not contain control characters.
     let c: String = c.chars().filter(|ch| !ch.is_control()).take(120).collect();
     format!("{APP_NAME}/{} ( {c} )", env!("CARGO_PKG_VERSION"))
 }
 
-/// Разрешённые хосты для запросов приложения и для открытия в браузере.
+/// Allowed hosts for application requests and opening in the browser.
 pub fn host_allowed(host: &str, allow: &[&str]) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     allow.iter().any(|a| {
@@ -37,7 +37,7 @@ pub fn host_allowed(host: &str, allow: &[&str]) -> bool {
     })
 }
 
-/// Разбор `https://host[:port]/...` без внешних зависимостей.
+/// Parse `https://host[:port]/...` without external dependencies.
 pub fn parse_https(url: &str) -> Result<(String, String)> {
     let rest = url
         .strip_prefix("https://")
@@ -127,7 +127,7 @@ impl std::fmt::Display for NetError {
 }
 impl std::error::Error for NetError {}
 
-/// Минимальный интервал между запросами к одному хосту.
+/// Minimum interval between requests to the same host.
 #[derive(Default)]
 pub struct RateLimiter {
     last: Mutex<HashMap<String, Instant>>,
@@ -152,13 +152,13 @@ impl RateLimiter {
     }
 }
 
-/// Общий для процесса ограничитель: обложки и поиск вместе не превышают лимиты хостов.
+/// Process-wide limiter: cover art and search together stay within host limits.
 pub fn global_limiter() -> Arc<RateLimiter> {
     static G: std::sync::OnceLock<Arc<RateLimiter>> = std::sync::OnceLock::new();
     G.get_or_init(|| Arc::new(RateLimiter::default())).clone()
 }
 
-/// Интервал по хосту: MusicBrainz — не чаще 1 запроса в секунду (с запасом).
+/// Per-host interval: MusicBrainz allows no more than one request per second (with headroom).
 pub fn host_interval(host: &str) -> Duration {
     match host {
         "musicbrainz.org" => Duration::from_millis(1100),
@@ -167,7 +167,7 @@ pub fn host_interval(host: &str) -> Duration {
     }
 }
 
-/// FNV-1a: стабильный ключ кэша между версиями Rust.
+/// FNV-1a: stable cache key across Rust versions.
 pub fn fnv64(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.bytes() {
@@ -211,7 +211,7 @@ impl Http {
         }
     }
 
-    /// GET с ручными редиректами: каждый адрес проверяется по списку разрешённых хостов.
+    /// GET with manual redirects: validate each URL against the allowed host list.
     pub fn get(&self, url: &str, allow: &[&str], max_bytes: u64) -> std::result::Result<Response, NetError> {
         let mut url = url.to_string();
         let mut retried = false;
@@ -249,7 +249,7 @@ impl Http {
             }
             match status {
                 404 => return Err(NetError::NotFound),
-                // Сервер перегружен/лимит: одна повторная попытка с паузой, затем ошибка.
+                // Server overloaded or rate-limited: retry once after a pause, then return an error.
                 503 | 429 if !retried => {
                     retried = true;
                     std::thread::sleep(Duration::from_millis(2000));
@@ -283,7 +283,7 @@ impl Http {
         Err(NetError::Other("слишком много редиректов".into()))
     }
 
-    /// JSON с дисковым кэшем (TTL).
+    /// JSON with a disk cache (TTL).
     pub fn get_json_cached(
         &self,
         url: &str,
@@ -310,7 +310,7 @@ impl Http {
         let resp = self.get(url, allow, MAX_JSON_BYTES)?;
         let v: serde_json::Value =
             serde_json::from_slice(&resp.body).map_err(|e| NetError::Other(format!("неверный JSON: {e}")))?;
-        // MusicBrainz сообщает ошибки полем `error` (в т.ч. «server is busy»): не кэшировать.
+        // MusicBrainz reports errors in the `error` field (including "server is busy"); do not cache them.
         if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
             return Err(NetError::Other(e.to_string()));
         }
@@ -322,7 +322,7 @@ impl Http {
     }
 }
 
-/// Хосты, которые разрешено открывать в браузере.
+/// Hosts allowed to open in the browser.
 pub const BROWSER_HOSTS: &[&str] = &[
     "musicbrainz.org",
     "coverartarchive.org",
@@ -348,7 +348,7 @@ pub fn validate_browser_url(url: &str) -> Result<()> {
 
 #[cfg(test)]
 thread_local! {
-    /// В тестах браузер не запускается: проверенные адреса записываются сюда.
+    /// Tests do not launch the browser; validated URLs are recorded here.
     pub static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -411,7 +411,7 @@ fn spawn_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Копирование в буфер обмена; при неудаче — OSC 52 (терминал передаёт текст в буфер).
+/// Copy to the clipboard; fall back to OSC 52 (the terminal copies the text) on failure.
 pub fn copy_to_clipboard(text: &str) -> Result<&'static str> {
     if let Ok(mut cb) = arboard::Clipboard::new()
         && cb.set_text(text.to_string()).is_ok()
@@ -460,7 +460,7 @@ pub fn dir_size(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Удалить самые старые файлы, пока каталог больше лимита.
+/// Remove the oldest files until the directory is within its size limit.
 pub fn trim_dir(dir: &Path, limit: u64) {
     let mut files: Vec<(SystemTime, u64, PathBuf)> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -485,7 +485,7 @@ pub fn trim_dir(dir: &Path, limit: u64) {
     }
 }
 
-/// Прочитать JSON-фикстуру (тесты адаптеров).
+/// Read a JSON fixture (adapter tests).
 #[cfg(test)]
 pub fn fixture(name: &str) -> serde_json::Value {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
@@ -550,8 +550,8 @@ mod tests {
 
     #[test]
     fn timeout_against_silent_server() {
-        // Локальный сервер, который принимает соединение и молчит — запрос должен завершиться таймаутом.
-        // HTTPS нужен для реальных запросов, поэтому здесь проверяем таймаут на уровне агента без https_only.
+        // A local server accepts the connection and remains silent; the request must time out.
+        // Real requests require HTTPS, so test the timeout at the agent level here without https_only.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {

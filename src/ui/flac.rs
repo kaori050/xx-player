@@ -1,10 +1,10 @@
-//! Панель «Найти FLAC ↗» (Shift+F или меню «Ещё»): одно поле, подсказки с задержкой 350 мс,
-//! вкладки «Сборники и альбомы» / «Треки», страницы, фильтры, команды.
+//! Find FLAC ↗ panel (Shift+F or More menu): a single field with suggestions debounced by 350 ms,
+//! Compilations & albums / Tracks tabs, pagination, filters, and commands.
 //!
-//! Клавиши: ↑↓ выбор · Enter открыть (без выбора — искать и выделить лучший) · Tab вкладка ·
-//! PgUp/PgDn страница · Ctrl+Y копировать ссылку · Ctrl+K копировать запрос · Ctrl+T треки релиза ·
-//! Ctrl+O поиск в Qobuz · Ctrl+F только подтверждённый FLAC · Ctrl+B ≥24 бит · Ctrl+R ≥96 кГц ·
-//! Ctrl+P цена · Ctrl+L страна · Esc закрыть.
+//! Keys: ↑↓ select · Enter open (with no selection, search and select the best match) · Tab switch tab ·
+//! PgUp/PgDn page · Ctrl+Y copy link · Ctrl+K copy query · Ctrl+T release tracks ·
+//! Ctrl+O search Qobuz · Ctrl+F confirmed FLAC only · Ctrl+B ≥24 bits · Ctrl+R ≥96 kHz ·
+//! Ctrl+P price · Ctrl+L country · Esc close.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ use crate::ui::keys::COUNTRIES;
 use crate::ui::theme::th;
 
 pub const DEBOUNCE: Duration = Duration::from_millis(350);
-/// Порог совпадения для показа (магазины показываются всегда).
+/// Minimum match score for display (stores are always shown).
 pub const MIN_MATCH: u32 = 35;
 
 pub struct ReleaseView {
@@ -48,17 +48,17 @@ pub struct FlacPanel {
     pub sel: Option<usize>,
     pub generation: u64,
     pub due: Option<Instant>,
-    /// Ответы текущего поколения по источникам (новый ответ источника заменяет его прежний).
+    /// Responses from the current generation by source (a new response replaces the previous one).
     pub by_source: BTreeMap<Source, Vec<SearchResult>>,
     pub pending: Vec<Source>,
     pub errors: BTreeMap<Source, String>,
     pub offline: bool,
     pub filters: Filters,
     pub stores: Vec<SearchResult>,
-    /// Ссылки из отношений URL открытого релиза.
+    /// Links from URL relationships for the open release.
     pub detail_links: Vec<SearchResult>,
     pub shown: Vec<SearchResult>,
-    /// Кэш запросов: (текст, вкладка, страница) → ответы источников.
+    /// Query cache: (text, tab, page) → source responses.
     cache: HashMap<(String, bool, u32), BTreeMap<Source, Vec<SearchResult>>>,
     pub highlight_best: bool,
     pub release: Option<ReleaseView>,
@@ -131,7 +131,7 @@ impl FlacPanel {
         self.sel = None;
     }
 
-    /// Запустить поиск (по таймеру или сразу).
+    /// Start a search (on a timer or immediately).
     pub fn run(&mut self, app_network: &crate::config::NetworkSettings) {
         self.due = None;
         self.generation += 1;
@@ -151,7 +151,7 @@ impl FlacPanel {
         self.stores.clear();
         if let Some(c) = self.cache.get(&self.key()) {
             self.by_source = c.clone();
-            // Переходы в магазины строятся заново (не требуют сети).
+            // Store links are rebuilt without requiring network access.
             if self.tab == Tab::Releases && self.page == 0 {
                 let q = Query::parse(&text);
                 let t = &app_network.providers;
@@ -212,7 +212,7 @@ impl FlacPanel {
         }
     }
 
-    /// Применить ответы фонового поиска; ответы прежних поколений игнорируются.
+    /// Apply background search responses, ignoring those from older generations.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         while let Ok(u) = self.worker.rx.try_recv() {
@@ -269,7 +269,7 @@ impl FlacPanel {
                     }
                     changed = true;
                 }
-                _ => {} // устаревший ответ
+                _ => {} // stale response
             }
         }
         if changed {
@@ -286,11 +286,11 @@ impl FlacPanel {
     }
 }
 
-// ------------------------------------------------------------------ App: открыть / тик
+// ------------------------------------------------------------------ App: open / tick
 
 impl App {
     pub fn open_flac_search(&mut self) {
-        // Начальный запрос — играющий трек («исполнитель - название»).
+        // Initial query comes from the current track ("artist - title").
         let initial = self
             .current_track()
             .map(|t| {
@@ -313,17 +313,17 @@ impl App {
         }
         let changed = p.poll() || due;
         if changed {
-            // Новые ответы могут переставить строки между двумя нажатиями.
+            // New responses can reorder rows between two key presses.
             self.mouse.cancel();
         }
         changed
     }
 }
 
-// ------------------------------------------------------------------ клавиши
+// ------------------------------------------------------------------ keyboard
 
-/// Какую ссылку открывает Enter: подтверждённый оффер — прямой HTTPS-файл FLAC (если есть),
-/// релиз — его страница, переход в магазин — проверенная страница поиска или каталог.
+/// Which link Enter opens: a confirmed offer opens the direct HTTPS FLAC file if available,
+/// a release opens its page, and a store link opens a verified search page or catalog.
 pub fn link_for(r: &SearchResult) -> Option<String> {
     if r.kind == ResultKind::ConfirmedOffer {
         r.download_url.clone().or(r.url.clone())
@@ -367,7 +367,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent) {
     let Some(p) = &mut app.flac else { return };
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
 
-    // Просмотр треков релиза.
+    // View release tracks.
     if p.release.is_some() {
         if matches!(k.code, KeyCode::Esc | KeyCode::Left | KeyCode::Backspace) || (ctrl && k.code == KeyCode::Char('t'))
         {
@@ -443,7 +443,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent) {
                     .position(|c| *c == p.filters.country)
                     .map(|i| i + 1)
                     .unwrap_or(0);
-                // После последней страны — «любая» (пусто).
+                // After the last country, cycle to "Any" (empty).
                 p.filters.country = COUNTRIES.get(i).map(|c| c.to_string()).unwrap_or_default();
                 p.rerank();
             }
@@ -468,7 +468,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent) {
         InputResult::Submit => match p.selected().cloned() {
             Some(r) => open_result(app, &r),
             None => {
-                // Enter без выбора: искать сейчас и выделить лучший результат.
+                // Enter with no selection: search now and highlight the best result.
                 p.highlight_best = true;
                 p.run(&net);
             }
@@ -513,7 +513,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent) {
     }
 }
 
-// ------------------------------------------------------------------ отрисовка
+// ------------------------------------------------------------------ rendering
 
 fn result_line(r: &SearchResult, width: usize, lang: Lang) -> Line<'static> {
     let t = th();
@@ -600,7 +600,7 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     ])
     .split(inner);
 
-    // Поле ввода с подсказкой-заполнителем.
+    // Input field with placeholder text.
     let label = format!("{} ", app.t("flac_field"));
     if p.input.text.is_empty() {
         f.render_widget(
@@ -616,7 +616,7 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let _ = label;
 
-    // Вкладки + состояние.
+    // Tabs and status.
     let titles = [app.t("flac_tab_releases"), app.t("flac_tab_tracks")];
     if p.release.is_none() {
         app.mouse.tabs(
@@ -669,7 +669,7 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         },
     );
 
-    // Фильтры.
+    // Filters.
     let on = |b: bool| if b { "✓" } else { "·" };
     let price = match p.filters.price {
         PriceFilter::All => app.t("flac_price_all"),
@@ -695,7 +695,7 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         rows[2],
     );
 
-    // Список или треклист релиза.
+    // Result list or release tracklist.
     let w = rows[3].width.saturating_sub(3) as usize;
     if let Some(v) = &p.release {
         let mut items: Vec<ListItem> = vec![];
@@ -761,7 +761,7 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         app.mouse.rows(Panel::Flac, rows[3], ls.offset(), p.shown.len());
     }
 
-    // Подробности выбранного.
+    // Details of the selected item.
     let det = match p.selected() {
         Some(r) => {
             let mut s = format!(

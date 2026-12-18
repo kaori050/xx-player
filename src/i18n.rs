@@ -32,7 +32,7 @@ impl Lang {
 pub fn tr(lang: Lang, key: &str) -> &'static str {
     // Columns follow Lang discriminants: English, Russian, Simplified Chinese, Korean, Japanese.
     let messages: &[&str; Lang::ALL.len()] = match key {
-        // Медиатека и навигация
+        // Library and navigation
         "library" => &["Library", "Медиатека", "音乐库", "음악 보관함", "ライブラリ"],
         "artists" => &["Artists", "Исполнители", "艺术家", "아티스트", "アーティスト"],
         "albums" => &["Albums", "Альбомы", "专辑", "앨범", "アルバム"],
@@ -263,7 +263,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         ],
         "tab_info" => &[" 2 Info ", " 2 Сведения ", " 2 信息 ", " 2 정보 ", " 2 情報 "],
         "tab_queue" => &[" 3 Queue ", " 3 Очередь ", " 3 队列 ", " 3 대기열 ", " 3 キュー "],
-        // Сведения
+        // Information
         "details" => &["Details", "Сведения", "详细信息", "상세 정보", "詳細情報"],
         "artist" => &["Artist", "Исполнитель", "艺术家", "아티스트", "アーティスト"],
         "album" => &["Album", "Альбом", "专辑", "앨범", "アルバム"],
@@ -288,7 +288,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "재생 중인 곡 없음",
             "再生中の曲はありません",
         ],
-        // Транспорт
+        // Transport
         "transport" => &["Playback", "Воспроизведение", "播放", "재생", "再生"],
         "vol" => &["Vol", "Громк.", "音量", "음량", "音量"],
         "src" => &["Source:", "Исходник:", "音源", "원본", "音源"],
@@ -329,7 +329,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "드래그 / Shift+↑↓ 순서 변경 · Enter 재생 · D 제거 · Esc 뒤로",
             "ドラッグ / Shift+↑↓ 並べ替え · Enter 再生 · D 削除 · Esc 戻る",
         ],
-        // Сообщения
+        // Messages
         "settings_error" => &[
             "Settings error, using defaults",
             "Ошибка в настройках, используются значения по умолчанию",
@@ -448,7 +448,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "프리셋을 삭제했습니다",
             "プリセットを削除しました",
         ],
-        // Поиск, ввод
+        // Search and input
         "search" => &["Search", "Поиск", "搜索", "검색", "検索"],
         "searching_local" => &[
             "Searching library…",
@@ -520,7 +520,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "재생목록에 추가",
             "プレイリストに追加",
         ],
-        // Первый запуск
+        // First launch
         "welcome" => &[
             "Welcome to XX Player",
             "Добро пожаловать в XX Player",
@@ -600,7 +600,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "フォルダなし · A で追加",
         ],
         "unavailable" => &["unavailable", "недоступна", "不可用", "사용할 수 없음", "利用不可"],
-        // Настройки
+        // Settings
         "settings" => &["Settings", "Настройки", "设置", "설정", "設定"],
         "mouse_key" => &["Left click", "ЛКМ", "左键单击", "왼쪽 클릭", "左クリック"],
         "mouse_help" => &[
@@ -827,7 +827,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         "preset_pop" => &["Pop", "Поп", "流行", "팝", "ポップ"],
         "preset_metal" => &["Metal", "Метал", "金属", "메탈", "メタル"],
         "preset_custom" => &["Custom", "Пользовательский", "自定义", "사용자 설정", "カスタム"],
-        // Демо и компакт
+        // Demo and compact mode
         "demo_title" => &[
             "Demo: visuals only, no sound",
             "Демо: визуализация без звука",
@@ -843,7 +843,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "Esc で戻る",
         ],
         "demo_short" => &["DEMO", "ДЕМО", "演示", "데모", "デモ"],
-        // Справка
+        // Help
         "help" => &["Help", "Справка", "帮助", "도움말", "ヘルプ"],
         "log" => &["Log", "Журнал", "日志", "로그", "ログ"],
         "help_nav" => &[
@@ -953,7 +953,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         "help_help" => &["this help", "эта справка", "显示帮助", "도움말 보기", "ヘルプを表示"],
         "help_quit" => &["quit", "выход", "退出", "종료", "終了"],
 
-        // Этап 3–4: разделы настроек
+        // Stages 3–4: settings sections
         "sec_library" => &["Library", "Медиатека", "音乐库", "음악 보관함", "ライブラリ"],
         "sec_sound" => &["Sound", "Звук", "声音", "사운드", "サウンド"],
         "sec_appearance" => &["Appearance", "Внешний вид", "外观", "화면 설정", "外観"],
@@ -1257,7 +1257,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "보관함, 재생목록, 폴더는 유지됩니다",
             "ライブラリ、プレイリスト、フォルダは保持されます",
         ],
-        // Обложки
+        // Cover art
         "cover" => &["Cover", "Обложка", "封面", "커버", "カバー"],
         "cover_src_manual" => &[
             "chosen manually",
@@ -1304,7 +1304,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "후보 없음 · 네트워크를 켜거나 파일을 선택하세요",
             "候補なし · ネット接続を有効にするかファイルを選択",
         ],
-        // Меню «Ещё»
+        // More menu
         "more" => &["More", "Ещё", "更多", "더 보기", "その他"],
         "more_flac" => &[
             "Find FLAC ↗",
@@ -1357,7 +1357,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "가져오기 폴더 다시 검색",
             "読み込み先を再スキャン",
         ],
-        // Импорт
+        // Import
         "import_failed" => &[
             "Import failed",
             "Импорт не выполнен",
@@ -1386,7 +1386,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "클립보드를 사용할 수 없습니다",
             "クリップボードを利用できません",
         ],
-        // Поиск FLAC
+        // Find FLAC
         "flac_title" => &[
             "Find FLAC ↗",
             "Найти FLAC ↗",
@@ -1522,7 +1522,7 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
             "확인된 검색 링크 없음 · ^K로 검색어 복사",
             "確認済み検索リンクなし · ^K で検索語をコピー",
         ],
-        // Действия (горячие клавиши)
+        // Actions (hotkeys)
         "act_play_pause" => &[
             "Pause / resume",
             "Пауза / продолжить",

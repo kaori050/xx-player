@@ -1,5 +1,5 @@
-//! Состояние приложения и логика (очередь, навигация, команды движку).
-//! Отрисовка — в `ui::draw`, разбор клавиш — в `ui::keys`.
+//! Application state and logic (queue, navigation, engine commands).
+//! Rendering lives in `ui::draw`; keyboard handling lives in `ui::keys`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ pub enum Screen {
     Diagnostics,
     Lyrics,
     Visualizer,
-    /// Добавление папки с музыкой (первый запуск или из настроек).
+    /// Add a music folder (on first launch or from Settings).
     AddRoot {
         first_run: bool,
     },
@@ -180,7 +180,7 @@ pub struct App {
     pub diagnostics: crate::ui::diagnostics::Diagnostics,
     pub scanner: Scanner,
     pub scan_progress: Option<String>,
-    /// Число заявок, которые сканер ещё не подтвердил через `BatchFinished`.
+    /// Number of requests the scanner has not yet acknowledged with `BatchFinished`.
     pub scan_jobs: usize,
     import_task: Option<import::Task>,
     pub import_progress: Option<String>,
@@ -194,7 +194,7 @@ pub struct App {
     cover_for: Option<PathBuf>,
     cover_gen: u64,
     pub art: Art,
-    /// Требуется полная очистка терминала (смена экрана/оформления — убрать графику).
+    /// A full terminal clear is required to remove graphics after a screen or layout change.
     pub needs_clear: bool,
     pub keymap: crate::ui::hotkeys::Keymap,
     pub more_menu: Option<usize>,
@@ -202,7 +202,7 @@ pub struct App {
     pub hotkey_capture: Option<crate::ui::hotkeys::Action>,
     pub confirm_reset: bool,
     pub flac: Option<crate::ui::flac::FlacPanel>,
-    /// Результаты проверки файлов декодером (импорт).
+    /// Decoder-based file verification results (import).
     pub verified: HashMap<PathBuf, crate::library::verify::VerifyReport>,
     pub analyzer: Analyzer,
     pub visual_view: crate::ui::visualizer::View,
@@ -419,14 +419,14 @@ impl App {
         if app.roots.is_empty() {
             app.screen = Screen::AddRoot { first_run: true };
         } else {
-            // Проверить изменения, произошедшие пока плеер был закрыт.
+            // Check for changes that occurred while the player was closed.
             let roots = app.roots.clone();
             app.send_scan(roots);
             if start_mini || app.settings.startup_mode == StartupMode::Mini {
                 app.screen = Screen::Mini;
             }
         }
-        // Восстановление: текущий трек загружается на паузе с сохранённой позиции.
+        // Restore the current track paused at its saved position.
         if let Some(i) = app.current
             && let Some(p) = app.queue.get(i).cloned()
         {
@@ -481,10 +481,10 @@ impl App {
         self.rng
     }
 
-    // ------------------------------------------------------------------ библиотека
+    // ------------------------------------------------------------------ library
 
     fn apply_index(&mut self, index: TrackIndex) {
-        // Пока сканер собирал индекс, пользователь мог удалить папку.
+        // The user may have removed the folder while the scanner was building the index.
         if index.roots.iter().any(|r| !self.roots.contains(r)) {
             return;
         }
@@ -650,7 +650,7 @@ impl App {
         self.screen = Screen::Browse;
     }
 
-    // ------------------------------------------------------------------ навигация
+    // ------------------------------------------------------------------ navigation
 
     pub fn level(&self) -> &Level {
         self.levels.last().expect("стек навигации не пуст")
@@ -972,7 +972,7 @@ impl App {
         items.get(sel).cloned()
     }
 
-    /// Треки, которые представляет элемент (группа целиком или один трек).
+    /// Tracks represented by the item (an entire group or a single track).
     pub fn item_tracks(&self, item: &Item) -> Vec<PathBuf> {
         match &item.kind {
             ItemKind::Track(p) | ItemKind::PlaylistEntry { path: p, .. } => vec![p.clone()],
@@ -995,7 +995,7 @@ impl App {
         match item.kind.clone() {
             ItemKind::Open(nav) => self.push_nav(nav),
             ItemKind::Track(p) | ItemKind::PlaylistEntry { path: p, .. } => {
-                // Очередь = текущий список, старт с выбранного трека.
+                // Use the current list as the queue, starting with the selected track.
                 let items = self.items();
                 let list: Vec<PathBuf> = items
                     .iter()
@@ -1019,7 +1019,7 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------------ поиск
+    // ------------------------------------------------------------------ search
 
     pub fn open_search(&mut self) {
         self.search = Some(Search {
@@ -1109,7 +1109,7 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------------ очередь и транспорт
+    // ------------------------------------------------------------------ queue and transport
 
     fn queue_changed(&mut self) {
         self.queue_dirty = true;
@@ -1196,7 +1196,7 @@ impl App {
         }
     }
 
-    /// В режиме shuffle следующий индекс разыгрывается один раз, до начала декодирования.
+    /// In shuffle mode, choose the next index once, before decoding begins.
     pub fn plan_next(&mut self) {
         self.planned_next = self.current.and_then(|_| self.next_index(true));
         self.send_plan();
@@ -1247,7 +1247,7 @@ impl App {
             return;
         }
         let Some(index) = self.planned_next.filter(|&i| self.queue.get(i) == Some(&path)) else {
-            // Очередь изменили одновременно с переключением аудиоустройства.
+            // The queue changed while the audio device was switching.
             self.on_track_ended(from);
             return;
         };
@@ -1418,7 +1418,7 @@ impl App {
         self.settings.dsd_dop && self.status.source.as_ref().is_some_and(|s| s.dsd_rate.is_some())
     }
 
-    // ------------------------------------------------------------------ звук и DSP
+    // ------------------------------------------------------------------ audio and DSP
 
     pub fn apply_audio_settings(&mut self) {
         let s = &self.settings;
@@ -1451,7 +1451,7 @@ impl App {
                     _ => (t.rg_track_db.or(t.rg_album_db), t.rg_track_peak.or(t.rg_album_peak)),
                 };
                 let g = g.unwrap_or(0.0);
-                // Защита от клиппинга по пику из тегов.
+                // Prevent clipping using the peak value from the tags.
                 match peak {
                     Some(pk) if pk > 0.0 => g.min(-20.0 * pk.log10()),
                     _ => g,
@@ -1467,7 +1467,7 @@ impl App {
             .store(self.total_gain_db - self.rg_applied_db + self.replay_gain(next));
     }
 
-    /// ReplayGain + ручное предусиление + автопредусиление → `pre_gain_db`.
+    /// ReplayGain + manual preamp + automatic preamp → `pre_gain_db`.
     pub fn update_gain_for(&mut self, path: Option<&Path>) {
         let rg = self.replay_gain(path);
         let eqs = &self.settings.eq;
@@ -1723,7 +1723,7 @@ impl App {
         self.save_settings();
     }
 
-    // ------------------------------------------------------------------ экраны
+    // ------------------------------------------------------------------ screens
 
     pub fn enter_demo(&mut self) {
         if self.screen != Screen::Demo {
@@ -1857,7 +1857,7 @@ impl App {
                 });
             }
             PromptKind::Contact => {
-                // Контакт идёт только в User-Agent; управляющие символы отбрасываются.
+                // Contact information goes only into the User-Agent; control characters are discarded.
                 self.settings.network.contact = text
                     .chars()
                     .filter(|c| !c.is_control())
@@ -1931,7 +1931,7 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------------ сохранение
+    // ------------------------------------------------------------------ persistence
 
     pub fn save_settings(&mut self) {
         if let Err(e) = self.settings.save(&self.paths.settings_file()) {
@@ -1973,9 +1973,9 @@ impl App {
         self.save_settings();
     }
 
-    // ------------------------------------------------------------------ периодические задачи
+    // ------------------------------------------------------------------ periodic tasks
 
-    /// Обработать фоновые события. Возвращает true, когда экран требует обновления.
+    /// Process background events. Returns true when the screen needs refreshing.
     pub fn tick(&mut self) -> bool {
         let status = self.engine.status();
         let mut changed = self.status != status;
@@ -2036,7 +2036,7 @@ impl App {
                 }
                 EngineEvent::AnalysisRing(c) => {
                     self.analysis = Some(c);
-                    // Частота DSP могла измениться — пересчитать автопредусиление.
+                    // The DSP sample rate may have changed; recalculate automatic preamp gain.
                     let p = self.current.and_then(|c| self.queue.get(c)).cloned();
                     self.update_gain_for(p.as_deref());
                 }
@@ -2123,7 +2123,7 @@ impl App {
                 ScanEvent::BatchFinished(count) => {
                     self.scan_progress = None;
                     self.scan_jobs = self.scan_jobs.saturating_sub(count);
-                    // Сводка импорта остаётся видимой и после сообщения об индексации.
+                    // The import summary remains visible after the indexing notification.
                     if self.scan_jobs == 0
                         && self.import_task.is_none()
                         && let Some(message) = self.import_progress.take()
@@ -2134,7 +2134,7 @@ impl App {
             }
         }
 
-        // Изменения файлов → отложенное инкрементальное пересканирование.
+        // File changes trigger a deferred incremental rescan.
         while let Ok(ev) = self.fs_rx.try_recv() {
             if let Ok(ev) = ev {
                 for p in ev.paths {
@@ -2161,7 +2161,7 @@ impl App {
             }
         }
 
-        // Копия PCM для анализатора.
+        // PCM copy for the analyzer.
         let mut got = 0;
         if let Some(c) = &mut self.analysis {
             while c.occupied_len() > 0 {
@@ -2174,12 +2174,12 @@ impl App {
             }
         }
         self.analysis_active = got > 0 && self.status.state == PlayState::Playing;
-        // Спектр должен затухнуть и при скрытом визуализаторе.
+        // The spectrum must decay even when the visualizer is hidden.
         if self.status.state != PlayState::Playing && self.analyzer.peaks().iter().any(|&p| p > 0.0) {
             self.update_visual();
         }
 
-        // Метры и индикатор клиппинга.
+        // Meters and clipping indicator.
         let pre = self.shared.peak_pre.take();
         let post = self.shared.peak_post.take();
         self.meter_pre = pre.max(self.meter_pre * 0.85);
@@ -2237,7 +2237,7 @@ impl App {
         }
     }
 
-    /// Обновить столбцы визуализатора не чаще заданной частоты кадров.
+    /// Update visualizer bars no more often than the configured frame rate.
     pub fn visual_due(&mut self) -> Option<f32> {
         let fps = self.effective_fps();
         let dt = self.last_visual.elapsed();
@@ -2279,7 +2279,7 @@ impl App {
         self.update_search();
     }
 
-    // ------------------------------------------------------------------ оформление, клавиши, сброс
+    // ------------------------------------------------------------------ appearance, keys, reset
 
     pub fn cycle_layout(&mut self) {
         self.set_layout(self.settings.appearance.layout.next());
@@ -2320,7 +2320,7 @@ impl App {
         self.save_settings();
     }
 
-    /// Сброс всех настроек (медиатека, плейлисты и папки не затрагиваются).
+    /// Reset all settings while preserving the library, playlists, and folders.
     pub fn reset_settings(&mut self) {
         if self.settings.prefer_exclusive() {
             self.engine.send(Command::SetExclusive(false));
@@ -2359,13 +2359,13 @@ impl App {
         self.cover_picker = Some(0);
     }
 
-    // ------------------------------------------------------------------ импорт
+    // ------------------------------------------------------------------ import
 
     pub fn downloads_dir() -> Option<PathBuf> {
         directories::UserDirs::new().and_then(|u| u.download_dir().map(|p| p.to_path_buf()))
     }
 
-    /// Папка импорта: из настроек, иначе `<первая папка медиатеки>/Imported`.
+    /// Import folder: use the setting, otherwise `<first library folder>/Imported`.
     pub fn import_dir(&self) -> Option<PathBuf> {
         self.settings
             .library
@@ -2475,7 +2475,7 @@ impl App {
                 root
             }
         };
-        // События наблюдателя от копирования покрывает одно сканирование всей партии.
+        // A single scan of the entire batch covers the watcher events generated by copying.
         self.dirty_roots.remove(&root.id);
         anyhow::ensure!(self.send_scan(vec![root]), "сканер медиатеки недоступен");
         Ok(())
@@ -2496,9 +2496,9 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------------ обложки
+    // ------------------------------------------------------------------ cover art
 
-    /// Трек, для которого показывается обложка: играющий, иначе выбранный в списке.
+    /// Track whose cover is displayed: currently playing, or the selected list item.
     pub fn cover_track(&mut self) -> Option<PathBuf> {
         if let Some(p) = &self.status.path {
             return Some(p.clone());
@@ -2541,7 +2541,7 @@ impl App {
         let mut changed = false;
         self.request_cover(false);
         while let Ok(r) = self.covers.results.try_recv() {
-            // Ответ для другого трека (пользователь переключился) — игнорировать.
+            // Ignore responses for a different track after the user has switched tracks.
             if r.generation != self.cover_gen {
                 continue;
             }

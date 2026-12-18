@@ -1,4 +1,4 @@
-//! Области кликов последнего кадра. Окно поверх списка заменяет его карту.
+//! Clickable regions from the last frame. An overlay replaces the list's hit map.
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -131,14 +131,14 @@ impl Mouse {
     pub fn tabs(&mut self, area: Rect, titles: &[&str], targets: &[Target]) {
         let mut x = area.x;
         for (title, &target) in titles.iter().zip(targets) {
-            // Стандартные поля Tabs по одной ячейке и разделитель │.
+            // Default Tabs padding of one cell and the │ separator.
             let width = title.width() as u16 + 2;
             self.add(Rect::new(x, area.y, width, 1).intersection(area), target);
             x = x.saturating_add(width + 1);
         }
     }
 
-    // Не сдвигаем видимые строки при клике по середине прокрученного списка.
+    // Keep visible rows stationary when the user clicks in the middle of a scrolled list.
     pub fn first(&mut self, panel: Panel, sel: usize, len: usize, height: usize) -> usize {
         let h = height.max(1);
         let offset = self.offsets.entry(panel).or_default();

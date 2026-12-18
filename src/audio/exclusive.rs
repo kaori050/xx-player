@@ -1,4 +1,4 @@
-//! WASAPI Exclusive. Все объекты COM создаются и освобождаются в потоке вывода.
+//! WASAPI Exclusive. All COM objects are created and released on the output thread.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -46,7 +46,7 @@ impl Format {
                 dst.copy_from_slice(&sample.to_le_bytes());
             } else {
                 let pcm = (sample as f64 * scale).round().clamp(-scale, scale - 1.0) as i32;
-                // В 32-битном контейнере 24 значащих бита выровнены по старшему краю.
+                // In a 32-bit container, the 24 valid bits are aligned to the most significant end.
                 let bytes = (pcm << (bits - valid)).to_le_bytes();
                 dst.copy_from_slice(&bytes[..bits / 8]);
             }
@@ -114,12 +114,12 @@ impl Stream {
                 .map_err(anyhow::Error::from)
                 .and_then(|_| {
                     let result = render(&id, rate, &mut state, &stopping, &tx, exact);
-                    // SAFETY: initialize_mta завершился успешно на этом потоке, объекты render уже освобождены.
+                    // SAFETY: initialize_mta succeeded on this thread, and the render objects have already been released.
                     unsafe { wasapi::deinitialize() };
                     result
                 });
             if let Err(e) = result {
-                // До старта ошибку получает открывающий поток, после старта — обработчик потери устройства.
+                // Before startup, errors go to the thread opening the device; afterward, they go to the device-loss handler.
                 if tx.send(Err(e)).is_err() && !stopping.load(Ordering::Acquire) {
                     state.shared.device_error.store(true, Ordering::Release);
                 }
@@ -168,7 +168,7 @@ fn render(
     event.wait_for_event(500)?;
     ready.send(Ok(format))?;
 
-    // SAFETY: регистрируем только текущий поток и снимаем регистрацию на нём же.
+    // SAFETY: only the current thread is registered, and registration is removed on that same thread.
     let mut task_index = 0;
     let priority = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) };
     let result = (|| -> Result<()> {

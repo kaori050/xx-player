@@ -1,9 +1,9 @@
-//! Десятиполосный эквалайзер: peaking biquad (RBJ Audio EQ Cookbook).
+//! Ten-band equalizer: peaking biquads (RBJ Audio EQ Cookbook).
 //!
-//! * `EqParams` — параметры, которые UI пишет в атомики (без блокировок).
-//! * `EqProcessor` — живёт в аудио-callback: независимое состояние на канал,
-//!   пересчёт коэффициентов при смене частоты, плавный crossfade при изменении.
-//! * Функции АЧХ — для кривой и автопредусиления (вызываются вне аудиопотока).
+//! * `EqParams`: parameters written by the UI to atomics (lock-free).
+//! * `EqProcessor` lives in the audio callback: independent state per channel,
+//!   coefficient recalculation on sample rate changes, and smooth crossfades.
+//! * Frequency response functions for the curve and automatic preamp (called outside the audio thread).
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
@@ -116,11 +116,11 @@ pub fn graphic_filters(gains: &[f32; BAND_COUNT]) -> [Filter; BAND_COUNT] {
         kind: FilterKind::Peak,
     })
 }
-/// Запас автопредусиления над максимумом суммарной АЧХ.
+/// Automatic preamp headroom above the maximum combined frequency response.
 pub const AUTO_PREAMP_HEADROOM_DB: f32 = 0.5;
-/// Максимум каналов, для которых заранее выделено состояние фильтров.
+/// Maximum channels with preallocated filter state.
 pub const MAX_CHANNELS: usize = 8;
-/// Длительность crossfade между старым и новым набором фильтров.
+/// Crossfade duration between the old and new filter sets.
 pub const CROSSFADE_MS: f32 = 30.0;
 
 pub struct EqPreset {
@@ -128,7 +128,7 @@ pub struct EqPreset {
     pub gains_db: [f32; 10],
 }
 
-/// Начальные данные: редактируемая отправная точка для жанров.
+/// Initial values: an editable starting point for genres.
 pub const EQ_PRESETS: [EqPreset; 8] = [
     EqPreset {
         id: "flat",
@@ -171,7 +171,7 @@ pub fn quantize_gain(g: f32) -> f32 {
     ((g / GAIN_STEP_DB).round() * GAIN_STEP_DB).clamp(GAIN_MIN_DB, GAIN_MAX_DB)
 }
 
-/// Полоса недоступна, если её центр на или выше частоты Найквиста.
+/// A band is unavailable if its center frequency is at or above Nyquist.
 pub fn band_active(band: usize, sample_rate: u32) -> bool {
     sample_rate > 0 && (BAND_HZ[band] as f64) < sample_rate as f64 / 2.0
 }
@@ -194,7 +194,7 @@ impl Coeffs {
         a2: 0.0,
     };
 
-    /// RBJ peaking EQ, нормированный на a0. Расчёт в f64 для точности на низких частотах.
+    /// RBJ peaking EQ normalized by a0. Compute in f64 for accuracy at low frequencies.
     pub fn peaking(f0: f64, gain_db: f64, q: f64, fs: f64) -> Coeffs {
         if gain_db.abs() < 1e-6 || f0 >= fs / 2.0 || fs <= 0.0 {
             return Coeffs::IDENTITY;
@@ -213,7 +213,7 @@ impl Coeffs {
         }
     }
 
-    /// |H(e^{jw})| в дБ на частоте `f`.
+    /// |H(e^{jw})| in dB at frequency `f`.
     pub fn magnitude_db(&self, f: f64, fs: f64) -> f64 {
         let w = 2.0 * PI * f / fs;
         let (s1, c1) = w.sin_cos();
@@ -230,7 +230,7 @@ impl Coeffs {
     }
 }
 
-/// Коэффициенты всех полос для заданной частоты дискретизации.
+/// Coefficients for all bands at the given sample rate.
 pub fn band_coeffs(gains_db: &[f32; BAND_COUNT], fs: u32) -> [Coeffs; BAND_COUNT] {
     let mut out = [Coeffs::IDENTITY; BAND_COUNT];
     for (i, c) in out.iter_mut().enumerate() {
@@ -241,7 +241,7 @@ pub fn band_coeffs(gains_db: &[f32; BAND_COUNT], fs: u32) -> [Coeffs; BAND_COUNT
     out
 }
 
-/// АЧХ каскада в дБ на частоте `f`.
+/// Cascade frequency response in dB at frequency `f`.
 pub fn cascade_response_db(gains_db: &[f32; BAND_COUNT], fs: u32, f: f64) -> f64 {
     band_coeffs(gains_db, fs)
         .iter()
@@ -249,7 +249,7 @@ pub fn cascade_response_db(gains_db: &[f32; BAND_COUNT], fs: u32, f: f64) -> f64
         .sum()
 }
 
-/// Максимум суммарной АЧХ на логарифмической сетке 20 Гц..min(20 кГц, 0.49·fs).
+/// Maximum combined response on a logarithmic grid from 20 Hz to min(20 kHz, 0.49·fs).
 pub fn cascade_max_db(gains_db: &[f32; BAND_COUNT], fs: u32) -> f64 {
     if fs == 0 {
         return 0.0;
@@ -264,7 +264,7 @@ pub fn cascade_max_db(gains_db: &[f32; BAND_COUNT], fs: u32) -> f64 {
         let db: f64 = coeffs.iter().map(|c| c.magnitude_db(f, fs as f64)).sum();
         max = max.max(db);
     }
-    // Точно на центрах полос — там пики.
+    // Include band centers exactly, where the peaks occur.
     for (i, &hz) in BAND_HZ.iter().enumerate() {
         if band_active(i, fs) && (hz as f64) <= hi {
             let db: f64 = coeffs.iter().map(|c| c.magnitude_db(hz as f64, fs as f64)).sum();
@@ -274,7 +274,7 @@ pub fn cascade_max_db(gains_db: &[f32; BAND_COUNT], fs: u32) -> f64 {
     max
 }
 
-/// Автопредусиление: компенсирует подъём АЧХ с запасом. Никогда не усиливает.
+/// Automatic preamp compensates for response boosts with headroom. It never adds gain.
 pub fn auto_preamp_db(gains_db: &[f32; BAND_COUNT], fs: u32) -> f32 {
     let max = cascade_max_db(gains_db, fs) as f32;
     if max <= 0.0 {
@@ -305,7 +305,7 @@ pub fn parametric_preamp_db(filters: &[Filter; BAND_COUNT], rate: u32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// Общие параметры (UI → аудио-callback) без блокировок.
+// Shared parameters (UI → audio callback), lock-free.
 // ---------------------------------------------------------------------------
 
 pub struct EqParams {
@@ -314,7 +314,7 @@ pub struct EqParams {
     frequencies: [AtomicU32; BAND_COUNT],
     quality: [AtomicU32; BAND_COUNT],
     kinds: [AtomicU32; BAND_COUNT],
-    /// Увеличивается при любом изменении — callback замечает и делает crossfade.
+    /// Increments on any change; the callback detects it and crossfades.
     pub version: AtomicU64,
 }
 
@@ -373,7 +373,7 @@ impl EqParams {
 }
 
 // ---------------------------------------------------------------------------
-// Обработка в аудиопотоке: без выделений памяти и блокировок.
+// Audio thread processing without allocations or locks.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Default)]
@@ -463,7 +463,7 @@ impl EqProcessor {
         }
     }
 
-    /// Применить параметры мгновенно (при старте потока / смене частоты).
+    /// Apply parameters immediately (at stream start or after a sample rate change).
     pub fn configure_now(&mut self, params: &EqParams) {
         if let Some((version, enabled, filters)) = params.snapshot() {
             self.current.configure(&filters, enabled, self.sample_rate);
@@ -484,7 +484,7 @@ impl EqProcessor {
         self.fading
     }
 
-    /// Обработать interleaved-блок на месте.
+    /// Process an interleaved block in place.
     pub fn process(&mut self, buf: &mut [f32], channels: usize, params: &EqParams) {
         let channels = channels.clamp(1, MAX_CHANNELS);
         if !self.fading
@@ -492,7 +492,7 @@ impl EqProcessor {
             && let Some((version, enabled, filters)) = params.snapshot()
         {
             self.seen_version = version;
-            // Состояние задержек зависит от коэффициентов и не переносится между каскадами.
+            // Delay state depends on the coefficients and does not carry over between cascades.
             self.next.configure(&filters, enabled, self.sample_rate);
             self.next.reset_state();
             self.fade_pos = 0;
@@ -587,10 +587,10 @@ mod tests {
             gains[band] = gain;
             let x = sine(BAND_HZ[band] as f64, fs, 1.0, 0.1);
             let y = run(gains, true, &x, fs);
-            // Пропускаем переходный процесс.
+            // Skip the transient response.
             let skip = fs as usize / 4;
             let measured = 20.0 * (rms(&y[skip..]) / rms(&x[skip..])).log10();
-            // Соседние полосы немного перекрываются, но они на 0 дБ — ожидаем точное попадание.
+            // Adjacent bands overlap slightly, but they are at 0 dB, so an exact match is expected.
             assert!(
                 (measured - gain as f64).abs() < 0.3,
                 "band {band}: {measured} vs {gain}"
@@ -613,9 +613,9 @@ mod tests {
     #[test]
     fn bands_at_or_above_nyquist_disabled() {
         assert!(band_active(9, 44_100));
-        assert!(!band_active(9, 32_000)); // 16 кГц == Найквист
+        assert!(!band_active(9, 32_000)); // 16 kHz == Nyquist
         assert!(!band_active(9, 22_050));
-        assert!(!band_active(8, 16_000)); // 8 кГц == Найквист
+        assert!(!band_active(8, 16_000)); // 8 kHz == Nyquist
         let c = band_coeffs(&[12.0; 10], 22_050);
         assert_eq!(c[9], Coeffs::IDENTITY);
         assert_ne!(c[8], Coeffs::IDENTITY);
@@ -627,7 +627,7 @@ mod tests {
         let a = band_coeffs(&g, 44_100);
         let b = band_coeffs(&g, 96_000);
         assert_ne!(a[5], b[5]);
-        // Центр 1 кГц сохраняет усиление на обеих частотах.
+        // The 1 kHz center retains its gain at both sample rates.
         for fs in [44_100, 48_000, 96_000, 192_000] {
             let mut one = [0.0; 10];
             one[5] = 6.0;
@@ -672,7 +672,7 @@ mod tests {
                 prev = *s;
             }
         }
-        // Синус 1 кГц амплитуды 0.4 (после +12 дБ) меняется за отсчёт не более чем на ~0.053.
+        // A 1 kHz sine wave with amplitude 0.4 (after +12 dB) changes by no more than ~0.053 per sample.
         assert!(max_jump < 0.06, "скачок {max_jump}");
         assert!(!p.is_fading());
         let tail = &y[y.len() - fs as usize / 4..];

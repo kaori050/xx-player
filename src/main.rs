@@ -1,4 +1,4 @@
-//! XX Player — локальный TUI-плеер (Ratatui + Crossterm, Symphonia, CPAL).
+//! XX Player: local TUI audio player (Ratatui + Crossterm, Symphonia, CPAL).
 
 mod app;
 mod audio;
@@ -105,7 +105,7 @@ fn real_main() -> Result<()> {
     ui::run(&mut app)
 }
 
-/// Проверка движка на реальном устройстве без TUI.
+/// Test the engine on a real device without the TUI.
 fn check_playback(files: &[PathBuf]) -> Result<()> {
     use audio::{Command, EngineEvent, EngineHandle, PlayState};
     use std::sync::Arc;

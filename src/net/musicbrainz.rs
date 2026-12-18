@@ -1,5 +1,5 @@
-//! MusicBrainz Web Service v2 (JSON). Лимит — 1 запрос/с с информативным User-Agent;
-//! превышение даёт 503. Разбор отделён от сети, чтобы тестировать на фикстурах.
+//! MusicBrainz Web Service v2 (JSON). Limit: one request per second with an informative User-Agent;
+//! exceeding it returns 503. Parsing is separate from network access so fixtures can be tested.
 
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ pub struct MbRecording {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MbUrlRel {
-    /// Тип связи MusicBrainz: «purchase for download», «free download», «streaming»…
+    /// MusicBrainz relationship type: "purchase for download", "free download", "streaming"…
     pub kind: String,
     pub url: String,
 }
@@ -62,7 +62,7 @@ pub struct MbReleaseDetail {
     pub tracks: Vec<MbTrack>,
 }
 
-/// Экранирование спецсимволов Lucene.
+/// Escape Lucene special characters.
 pub fn lucene_escape(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -273,7 +273,7 @@ pub fn release_detail(http: &Http, mbid: &str) -> Result<MbReleaseDetail, NetErr
     )?))
 }
 
-/// Запрос «альбом + исполнитель» для поиска релиза обложки.
+/// An "album + artist" query to find a cover art release.
 pub fn album_query(artist: &str, album: &str) -> String {
     format!(
         "release:\"{}\" AND artist:\"{}\"",

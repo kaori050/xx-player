@@ -1,4 +1,4 @@
-//! Проверка и копирование музыки, разбор и сохранение плейлистов вне потока интерфейса.
+//! Verify and copy music, parse and save playlists outside the UI thread.
 
 use std::fs::{self, File};
 use std::io;
@@ -62,7 +62,7 @@ impl Task {
     }
 
     pub fn finish(self) -> Result<Outcome> {
-        // При выходе из плеера завершаем текущий файл и останавливаемся между файлами.
+        // On player exit, finish the current file and stop between files.
         drop(self.progress);
         self.thread
             .join()
@@ -144,7 +144,7 @@ fn import_audio(source: &Path, target: &Path, progress: Sender<(usize, usize)>) 
             Err(e) => errors.push(format!("{}: {e:#}", path.display())),
         }
     }
-    // Разметка переносится только с успешно добавленной музыкой. Существующие файлы не заменяем.
+    // Copy sidecar files only with successfully imported music. Preserve existing files.
     let added: std::collections::HashSet<_> = imported.iter().map(|(p, _)| stem(p)).collect();
     if !added.is_empty() {
         for path in sidecars {
@@ -185,7 +185,7 @@ fn copy_verified(source: &Path, dest: &Path) -> Result<Option<verify::VerifyRepo
         return Ok(None);
     }
     let report = verify::verify(source)?;
-    // Сканер видит аудиофайл только после полного копирования. Чужой файл не заменяем.
+    // The scanner sees the audio file only after copying finishes. Never replace another file.
     let mut temp = NamedTempFile::new_in(dest.parent().context("нет папки назначения")?)?;
     io::copy(&mut File::open(source)?, temp.as_file_mut())?;
     match temp.persist_noclobber(dest) {

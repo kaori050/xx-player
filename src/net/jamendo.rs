@@ -1,6 +1,6 @@
-//! Jamendo API v3.0 (`/tracks`). Документированные параметры: `client_id` (обязателен),
-//! `search`, `audiodlformat=flac`, `limit`, `offset`. Загрузка разрешена, только если
-//! `audiodownload_allowed == true` и `audiodownload` не пуст. Без ключа источник выключен.
+//! Jamendo API v3.0 (`/tracks`). Documented parameters: `client_id` (required),
+//! `search`, `audiodlformat=flac`, `limit`, `offset`. Downloading is allowed only if
+//! `audiodownload_allowed == true` and `audiodownload` is nonempty. The source is disabled without a key.
 
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ pub struct JamendoTrack {
     pub artist: String,
     pub album: String,
     pub share_url: String,
-    /// Ссылка на файл в формате, запрошенном через `audiodlformat`.
+    /// Link to the file in the format requested with `audiodlformat`.
     pub download_url: String,
     pub download_allowed: bool,
     pub license: String,
@@ -55,7 +55,7 @@ pub fn parse_tracks(v: &Value) -> Vec<JamendoTrack> {
         .unwrap_or_default()
 }
 
-/// Проверка ответа API на ошибку (`headers.status != "success"`).
+/// Check the API response for errors (`headers.status != "success"`).
 pub fn api_error(v: &Value) -> Option<String> {
     let h = v.get("headers")?;
     if h.get("status").and_then(|s| s.as_str()) == Some("success") {

@@ -1,11 +1,11 @@
-//! Однострочное текстовое поле. Пока поле активно, горячие клавиши не перехватывают ввод.
+//! Single-line text field. Hotkeys do not intercept input while the field is active.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[derive(Debug, Clone, Default)]
 pub struct TextInput {
     pub text: String,
-    /// Позиция курсора в символах.
+    /// Cursor position in characters.
     pub cursor: usize,
 }
 
@@ -14,7 +14,7 @@ pub enum InputResult {
     Unchanged,
     Submit,
     Cancel,
-    /// Клавиша не относится к полю (стрелки вверх/вниз, Tab…).
+    /// Key unrelated to the field (Up/Down, Tab…).
     Other(KeyEvent),
 }
 
@@ -110,7 +110,7 @@ impl TextInput {
         }
     }
 
-    /// Автодополнение пути к каталогу по Tab.
+    /// Autocomplete directory paths on Tab.
     pub fn complete_dir(&mut self) {
         let text = crate::app::expand_tilde(&self.text);
         let path = std::path::Path::new(&text);

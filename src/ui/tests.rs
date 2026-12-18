@@ -1,4 +1,4 @@
-//! Тесты интерфейса на TestBackend: экраны, клавиши, демо, сессия.
+//! UI tests using TestBackend: screens, keys, demo, and session.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -629,7 +629,7 @@ fn large_library_startup() {
     let p = paths(dir.path());
     p.ensure().unwrap();
     let lib = crate::library::Library::open(&p.library_db()).unwrap();
-    // Отключённый диск: сканер не должен удалить сохранённые записи.
+    // Disconnected drive: the scanner must retain saved entries.
     lib.conn
         .execute_batch(
             "
@@ -695,7 +695,7 @@ pub(super) fn type_text(app: &mut App, s: &str) {
     }
 }
 
-/// Дождаться окончания фонового сканирования.
+/// Wait for background scanning to finish.
 pub(super) fn wait_scan(app: &mut App, expect_tracks: usize) {
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(20) {
@@ -801,7 +801,7 @@ fn first_run_shows_onboarding_and_demo_works_with_empty_library() {
     let s = render(&mut app, 100, 30);
     assert!(s.contains("Welcome to XX Player"), "{s}");
 
-    // Демо из экрана первого запуска: подпись «ДЕМО», очередь не меняется, звук не запускается.
+    // Demo from the first-launch screen: show the demo label, leave the queue unchanged, and play no audio.
     key(&mut app, KeyCode::Char('d'));
     assert_eq!(app.screen, Screen::Demo);
     std::thread::sleep(Duration::from_millis(50));
@@ -809,9 +809,9 @@ fn first_run_shows_onboarding_and_demo_works_with_empty_library() {
     assert!(s.contains("DEMO"), "{s}");
     assert!(app.queue.is_empty());
     assert_eq!(app.status.state, crate::audio::PlayState::Stopped);
-    // Столбцы нарисованы.
+    // Spectrum bars are rendered.
     assert!(s.contains('█') || s.contains('▆') || s.contains('▄'), "{s}");
-    // Очень маленькое окно — текстовый резерв.
+    // Very small window: text fallback.
     let s = render(&mut app, 16, 2);
     assert!(s.contains("[DEMO]"), "{s}");
     key(&mut app, KeyCode::Esc);
@@ -868,7 +868,7 @@ fn language_picker_uses_english_names_and_keeps_the_selection() {
 fn demo_from_settings_returns_to_settings() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(paths(dir.path()), false, false).unwrap();
-    key(&mut app, KeyCode::Esc); // пропустить первый запуск
+    key(&mut app, KeyCode::Esc); // skip first-time setup
     assert_eq!(app.screen, Screen::Main);
     let s = render(&mut app, 100, 30);
     assert!(s.contains("Library is empty"), "{s}");
@@ -898,7 +898,7 @@ fn library_flow_search_queue_mini_and_session() {
     let s = render(&mut app, 120, 34);
     assert!(s.contains("Исполнители"), "{s}");
 
-    // Поиск: буквы q/s/e/v — обычный ввод, а не горячие клавиши.
+    // Search: q/s/e/v letters are ordinary input rather than hotkeys.
     key(&mut app, KeyCode::Char('/'));
     type_text(&mut app, "sweep");
     assert!(!app.quit);
@@ -916,9 +916,9 @@ fn library_flow_search_queue_mini_and_session() {
     assert!(app.search.is_none());
     assert!(matches!(app.level().nav, Nav::AlbumTracks { .. }));
 
-    // A — добавить альбом в очередь.
+    // A adds the album to the queue.
     app.levels.truncate(1);
-    app.levels[0].sel = 1; // «Альбомы»
+    app.levels[0].sel = 1; // "Albums"
     key(&mut app, KeyCode::Enter);
     let albums = app.items();
     assert_eq!(
@@ -934,7 +934,7 @@ fn library_flow_search_queue_mini_and_session() {
     app.levels.last_mut().unwrap().sel = idx;
     key(&mut app, KeyCode::Char('a'));
     assert_eq!(app.queue.len(), 3);
-    // Альбом открывается, треки по номерам.
+    // Open the album with tracks in numerical order.
     key(&mut app, KeyCode::Enter);
     let tr = app.items();
     assert!(
@@ -943,7 +943,7 @@ fn library_flow_search_queue_mini_and_session() {
         tr.iter().map(|i| &i.label).collect::<Vec<_>>()
     );
 
-    // Фильтр Hi-Res: 5 треков.
+    // Hi-Res filter: 5 tracks.
     app.levels.truncate(1);
     key(&mut app, KeyCode::Char('f'));
     key(&mut app, KeyCode::Char('f'));
@@ -951,20 +951,20 @@ fn library_flow_search_queue_mini_and_session() {
     assert_eq!(items[2].detail, "5");
     key(&mut app, KeyCode::Char('f'));
 
-    // Повтор и перемешивание.
+    // Repeat and shuffle.
     key(&mut app, KeyCode::Char('r'));
     assert_eq!(app.repeat, Repeat::All);
     key(&mut app, KeyCode::Char('z'));
     assert!(app.shuffle);
 
-    // Узкий экран: вкладки.
+    // Narrow screen: tabs.
     let s = render(&mut app, 60, 24);
     assert!(s.contains("1 Медиатека") && s.contains("2 Сведения"), "{s}");
     key(&mut app, KeyCode::Tab);
     let s = render(&mut app, 60, 24);
     assert!(s.contains("Сведения"), "{s}");
 
-    // Компактный режим ~30×8.
+    // Compact mode at approximately 30×8.
     key(&mut app, KeyCode::Char('v'));
     assert_eq!(app.screen, Screen::Mini);
     let s = render(&mut app, 30, 8);
@@ -974,7 +974,7 @@ fn library_flow_search_queue_mini_and_session() {
     key(&mut app, KeyCode::Char('v'));
     assert_eq!(app.screen, Screen::Main);
 
-    // EQ: сброс, обход, клиппинг-индикатор отображается.
+    // EQ: reset, bypass, and clipping indicator are displayed.
     key(&mut app, KeyCode::Char('e'));
     assert_eq!(app.screen, Screen::Eq);
     key(&mut app, KeyCode::Up);
@@ -999,7 +999,7 @@ fn library_flow_search_queue_mini_and_session() {
     key(&mut app, KeyCode::Esc);
     assert_eq!(app.screen, Screen::Main);
 
-    // Плейлист: создать, экспорт и импорт M3U8 с относительными путями.
+    // Playlist: create, export, and import M3U8 with relative paths.
     let pl = app.lib.create_playlist("Тест плейлист").unwrap();
     let q = app.queue.clone();
     app.lib.append_to_playlist(pl, &q).unwrap();
@@ -1014,7 +1014,7 @@ fn library_flow_search_queue_mini_and_session() {
     let imported = app.playlists.iter().find(|p| p.name == "тест").unwrap();
     assert_eq!(app.lib.playlist_items(imported.id).unwrap(), q);
 
-    // Сессия: сохранить и восстановить на паузе.
+    // Session: save and restore while paused.
     app.current = Some(1);
     app.shutdown();
     let saved = Session::load(&app.paths.session_file());
@@ -1074,7 +1074,7 @@ fn file_watcher_updates_index() {
     wait_scan(&mut app, 1);
     std::thread::sleep(Duration::from_millis(300));
     testgen::write_flac_sine(&music.join("новый трек.flac"), 44_100, 16, 2, 0.5, 440.0, &[]).unwrap();
-    // Изменение файлов → отложенное (≈2 с) инкрементальное пересканирование.
+    // File changes trigger a deferred (approximately 2 s) incremental rescan.
     let t0 = Instant::now();
     while app.tracks.len() < 2 && t0.elapsed() < Duration::from_secs(15) {
         app.tick();
@@ -1083,7 +1083,7 @@ fn file_watcher_updates_index() {
     assert_eq!(app.tracks.len(), 2, "индекс не обновился после добавления файла");
 }
 
-// ------------------------------------------------------------------ этапы 3–4
+// ------------------------------------------------------------------ stages 3–4
 
 pub(super) fn ctrl(app: &mut App, c: char) {
     keys::handle_key(app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
@@ -1106,7 +1106,7 @@ fn all_color_layout_combinations_render() {
     let mut app = library_app(dir.path());
     app.set_language(crate::i18n::Lang::Ru);
     app.narrow_tab = NarrowTab::Info;
-    // Включить трек, чтобы панели показывали данные.
+    // Play a track so the panels display data.
     let first = app.tracks[0].path.clone();
     app.queue = vec![first];
     app.play_index(0);
@@ -1283,7 +1283,7 @@ fn palette_background_and_16_color_selection() {
     term.draw(|f| draw::draw(f, &mut app)).unwrap();
     let buf = term.backend().buffer().clone();
     assert_eq!(buf[(99, 29)].bg, Color::Rgb(0x0A, 0x16, 0x0D), "фон зелёной схемы");
-    // 16 цветов: выделенный пункт — инверсия + жирный.
+    // 16 colors: selected item uses reverse video and bold.
     app.truecolor = false;
     for &c in crate::config::ColorScheme::ALL {
         app.settings.appearance.color = c;
@@ -1308,7 +1308,7 @@ fn hi_fi_default_and_palette_cycle_in_both_directions() {
     assert_eq!(ColorScheme::ALL.len(), 11);
     for &color in ColorScheme::ALL {
         assert_eq!(app.settings.appearance.color, color);
-        key(&mut app, KeyCode::Char('с')); // Русская раскладка
+        key(&mut app, KeyCode::Char('с')); // Russian keyboard layout
     }
     assert_eq!(app.settings.appearance.color, ColorScheme::Cyan);
     key(&mut app, KeyCode::Char('s'));
@@ -1609,7 +1609,7 @@ fn settings_sections_and_hotkey_editing() {
     ] {
         assert!(s.contains(&format!("── {sec}")), "{sec}\n{s}");
     }
-    // Узкий экран: настройки не паникуют.
+    // Narrow screen: settings render without panicking.
     for (w, h) in [(30, 8), (50, 12)] {
         render(&mut app, w, h);
     }
@@ -1621,18 +1621,18 @@ fn settings_sections_and_hotkey_editing() {
     app.settings_sel = idx;
     key(&mut app, KeyCode::Enter);
     assert_eq!(app.hotkey_capture, Some(Action::Next));
-    // Конфликт с «Предыдущий трек» — не назначается, режим записи остаётся.
+    // Conflict with Previous Track: reject the binding and remain in capture mode.
     key(&mut app, KeyCode::Char('p'));
     assert_eq!(app.keymap.spec(Action::Next).format(), "n");
     assert_eq!(app.hotkey_capture, Some(Action::Next));
     assert!(app.current_message().unwrap().contains("Конфликт"));
-    // Свободная комбинация.
+    // Unassigned key combination.
     keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
     assert_eq!(app.hotkey_capture, None);
     assert_eq!(app.keymap.spec(Action::Next).format(), "ctrl+j");
     let (saved, _) = crate::config::Settings::load(&paths(dir.path()).settings_file());
     assert_eq!(saved.hotkeys.get("next").map(String::as_str), Some("ctrl+j"));
-    // Сброс всех настроек требует подтверждения.
+    // Resetting all settings requires confirmation.
     app.settings_sel = items.iter().position(|i| *i == keys::SettingItem::ResetAll).unwrap();
     app.settings.visual.fps = 55;
     key(&mut app, KeyCode::Enter);
@@ -1648,12 +1648,12 @@ fn flac_panel_offline_flow() {
     let mut app = library_app(dir.path());
     app.set_language(crate::i18n::Lang::Ru);
     assert!(!app.settings.network.enabled);
-    // «Ещё» → «Найти FLAC ↗».
+    // More → Find FLAC ↗.
     key(&mut app, KeyCode::Char('m'));
     assert!(app.more_menu.is_some());
     key(&mut app, KeyCode::Enter);
     assert!(app.flac.is_some());
-    // Буквы — ввод, а не горячие клавиши; результат только после задержки.
+    // Letters are treated as input, not hotkeys; results appear only after the debounce delay.
     type_text(&mut app, "Ля 440");
     app.tick();
     assert!(app.flac.as_ref().unwrap().due.is_some(), "подсказки ждут 350 мс");
@@ -1673,27 +1673,27 @@ fn flac_panel_offline_flow() {
         s.contains("Qobuz") && s.contains("Bandcamp"),
         "переходы в магазины без сети:\n{s}"
     );
-    // Вкладка «Треки»: локальный трек.
+    // Tracks tab: local track.
     key(&mut app, KeyCode::Tab);
     std::thread::sleep(Duration::from_millis(100));
     app.tick();
     let s = render(&mut app, 120, 30);
     assert!(s.contains("Ля 440") && s.contains("в медиатеке"), "{s}");
-    // Enter без выбора — искать и выделить лучший.
+    // Enter without selection searches and highlights the best match.
     key(&mut app, KeyCode::Enter);
     std::thread::sleep(Duration::from_millis(100));
     app.tick();
     assert_eq!(app.flac.as_ref().unwrap().sel, Some(0));
-    // Фильтр «только подтверждённый FLAC»: непроверенный локальный файл скрывается.
+    // Confirmed FLAC only filter hides an unverified local file.
     ctrl(&mut app, 'f');
     assert!(app.flac.as_ref().unwrap().shown.is_empty());
     ctrl(&mut app, 'f');
-    // Shift+F тоже открывает панель; Esc закрывает.
+    // Shift+F also opens the panel; Esc closes it.
     key(&mut app, KeyCode::Esc);
     assert!(app.flac.is_none());
     keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
     assert!(app.flac.is_some());
-    // Узкий экран.
+    // Narrow screen.
     render(&mut app, 40, 12);
 }
 
@@ -1772,7 +1772,7 @@ fn import_verifies_and_rescans() {
     assert!(!r.hires(), "имя файла не делает его Hi-Res");
     wait_scan(&mut app, 9);
     assert!(app.tracks.iter().any(|t| t.title == "Импорт"));
-    // Повторный импорт той же папки — ничего нового.
+    // Importing the same folder again adds nothing.
     app.open_prompt(PromptKind::ImportFile, &dl.to_string_lossy());
     key(&mut app, KeyCode::Enter);
     wait_import(&mut app);

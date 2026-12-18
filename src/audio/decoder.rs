@@ -1,4 +1,4 @@
-//! Потоковое декодирование через Symphonia (FLAC, WAV, MP3, Opus, Vorbis, ALAC, AIFF…).
+//! Streaming decoding with Symphonia (FLAC, WAV, MP3, Opus, Vorbis, ALAC, AIFF…).
 
 use std::fs::File;
 use std::path::Path;
@@ -20,7 +20,7 @@ use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 use super::adpcm_wave::AdpcmWave;
 
-/// Параметры исходника, как они есть в файле.
+/// Source parameters as stored in the file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SourceInfo {
     pub codec: String,
@@ -42,7 +42,7 @@ pub struct Decoder {
     buf: Vec<f32>,
     exact_bits: Option<u32>,
     pcm: Vec<i32>,
-    /// Позиция (сек) первого кадра последнего блока.
+    /// Position in seconds of the first frame of the last block.
     pub last_pts_secs: f64,
     skip_frames: usize,
     start_frame: u64,
@@ -92,7 +92,7 @@ fn codec_name(path: &Path, id: AudioCodecId) -> String {
         CODEC_ID_MP3 => "MP3".into(),
         CODEC_ID_AAC => "AAC".into(),
         _ => {
-            // PCM-кодеки Symphonia лежат в диапазоне 0x100..0x200.
+            // Symphonia's PCM codec IDs are in the range 0x100..0x200.
             let hex = u32::from_str_radix(format!("{id}").trim_start_matches("0x"), 16).unwrap_or(0);
             if (0x100..0x200).contains(&hex) {
                 format!("PCM {ext}")
@@ -228,7 +228,7 @@ impl Decoder {
         Ok(result)
     }
 
-    /// Проверяем идентификатор кодека, а не расширение или название контейнера.
+    /// Check the codec identifier rather than the extension or container name.
     pub fn require_exact_pcm(&mut self) -> Result<u32> {
         use symphonia::core::codecs::audio::well_known::*;
         let params = self
@@ -265,7 +265,7 @@ impl Decoder {
         }
     }
 
-    /// Следующий блок interleaved f32 в каналах исходника. `None` — конец файла.
+    /// Next interleaved f32 block in the source channel configuration. `None` means end of file.
     pub fn next_block(&mut self) -> Result<Option<&[f32]>> {
         if let Some(dsd) = &mut self.dsd {
             return Ok(dsd.decode(&mut self.buf)?.then_some(&self.buf));
@@ -310,8 +310,8 @@ impl Decoder {
                                 && audio.spec().channels().count() == self.info.channels,
                             "Bit-perfect: параметры декодера изменились"
                         );
-                        // Symphonia выравнивает целые сэмплы по старшим битам i32.
-                        // После этой проверки нормализация степенью двойки обратима в f32.
+                        // Symphonia aligns integer samples to the most significant bits of i32.
+                        // After this check, power-of-two normalization is reversible in f32.
                         self.pcm.resize(n, 0);
                         audio.copy_to_slice_interleaved(&mut self.pcm[..]);
                         let mask = (1_i32 << (32 - bits)) - 1;
@@ -354,7 +354,7 @@ impl Decoder {
                 }
                 Err(SymError::DecodeError(_)) | Err(SymError::IoError(_)) => {
                     anyhow::ensure!(self.exact_bits.is_none(), "Bit-perfect: повреждённый пакет");
-                    // Повреждённый пакет: пропускаем, но не бесконечно.
+                    // Skip damaged packets, but only up to the error limit.
                     self.decode_errors += 1;
                     if self.decode_errors > 500 {
                         return Err(anyhow!("слишком много ошибок декодирования"));
@@ -366,7 +366,7 @@ impl Decoder {
         }
     }
 
-    /// Перемотка. Возвращает фактическую позицию в секундах.
+    /// Seek, returning the actual position in seconds.
     pub fn seek(&mut self, secs: f64) -> Result<f64> {
         if let Some(dsd) = &mut self.dsd {
             return dsd.seek(secs);
@@ -392,7 +392,7 @@ impl Decoder {
         self.decoder.as_mut().context("Missing audio decoder")?.reset();
         self.eof = false;
         let actual = self.ts_to_secs(actual_ts);
-        // После освобождения WASAPI на паузе не проигрывать начало пакета повторно.
+        // Do not replay the beginning of a packet after releasing WASAPI while paused.
         self.skip_frames = ((secs - actual).max(0.0) * rate).round() as usize;
         self.last_pts_secs = (actual + self.skip_frames as f64 / rate - self.start_frame as f64 / rate).max(0.0);
         self.remaining = self

@@ -1,7 +1,7 @@
-//! Общее состояние аудиопотока и обработка блока в callback.
+//! Shared audio stream state and callback block processing.
 //!
-//! Всё, что здесь вызывается из callback, не выделяет память, не блокирует
-//! и не делает I/O: только атомики, заранее выделенные буферы и кольцевые очереди.
+//! Everything called from the callback avoids memory allocation, blocking,
+//! and I/O: only atomics, preallocated buffers, and ring buffers are used.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -12,7 +12,7 @@ use ringbuf::{HeapCons, HeapProd};
 use super::dsd::{DOP_SILENCE, dop_sample};
 use super::eq::{EqParams, EqProcessor};
 
-/// f32 в атомике.
+/// An atomic f32.
 #[derive(Default)]
 pub struct AtomicF32(AtomicU32);
 impl AtomicF32 {
@@ -25,7 +25,7 @@ impl AtomicF32 {
     pub fn store(&self, v: f32) {
         self.0.store(v.to_bits(), Ordering::Relaxed)
     }
-    /// Максимум для неотрицательных значений (порядок битов совпадает с порядком чисел).
+    /// Maximum of nonnegative values (bit ordering matches numeric ordering).
     pub fn fetch_max(&self, v: f32) {
         self.0.fetch_max(v.max(0.0).to_bits(), Ordering::Relaxed);
     }
@@ -34,23 +34,23 @@ impl AtomicF32 {
     }
 }
 
-// Только движок пишет в запасной буфер. Callback получает его после публикации READY.
-// Смену трека и отмену выбирает один CAS: старые данные никогда не подмешиваются к новым.
+// Only the engine writes to the standby buffer. The callback receives it after READY is published.
+// One CAS resolves track changes and cancellation, preventing old data from mixing with new data.
 pub(super) const EMPTY: u8 = 0;
 pub(super) const READY: u8 = 1;
 pub(super) const DISCARD: u8 = 2;
 pub(super) const SWITCHING: u8 = 3;
 pub(super) const SWITCHED: u8 = 4;
 
-/// Состояние, разделяемое UI, движком и callback.
+/// State shared by the UI, engine, and callback.
 pub struct Shared {
     pub paused: AtomicBool,
-    /// Линейная громкость 0..1 (в Direct игнорируется).
+    /// Linear volume from 0 to 1 (ignored in Direct mode).
     pub volume: AtomicF32,
     pub direct: AtomicBool,
     pub limiter: AtomicBool,
     pub crossfeed: AtomicF32,
-    /// Предусиление DSP в дБ: ReplayGain + ручное + авто (считается вне callback).
+    /// DSP preamp gain in dB: ReplayGain + manual + automatic (computed outside the callback).
     pub pre_gain_db: AtomicF32,
     pub next_gain_db: AtomicF32,
     pub(super) boundary: AtomicU8,
@@ -58,12 +58,12 @@ pub struct Shared {
     /// The UI advances this before publishing settings for a different output.
     pub(crate) output_revision: AtomicU64,
 
-    /// Сброс буферов: движок увеличивает `flush_gen`, callback очищает очередь и отвечает `flush_ack`.
+    /// Buffer flush: engine increments `flush_gen`; callback clears the queue and acknowledges with `flush_ack`.
     pub flush_gen: AtomicU64,
     pub flush_ack: AtomicU64,
-    /// Кадры, выведенные с момента последнего сброса (для позиции).
+    /// Frames output since the last flush (for playback position).
     pub frames_played: AtomicU64,
-    /// Позиция (сек) в момент последнего сброса, f64 в битах.
+    /// Position in seconds at the last flush, stored as f64 bits.
     pub base_pos: AtomicU64,
     pub out_rate: AtomicU32,
     pub out_channels: AtomicU32,
@@ -73,11 +73,11 @@ pub struct Shared {
     pub limiter_gr_db: AtomicF32,
     pub peak_pre: AtomicF32,
     pub peak_post: AtomicF32,
-    /// Пики после DSP по каналам L/R (для VU-метров Hi-Fi).
+    /// Post-DSP L/R peaks for the Hi-Fi VU meters.
     pub peak_l: AtomicF32,
     pub peak_r: AtomicF32,
     pub device_error: AtomicBool,
-    /// Callback жив (увеличивается при каждом вызове).
+    /// Callback heartbeat (increments on every invocation).
     pub callbacks: AtomicU64,
 }
 
@@ -132,7 +132,7 @@ pub fn lin_to_db(x: f32) -> f32 {
     if x <= 1e-9 { -180.0 } else { 20.0 * x.log10() }
 }
 
-/// Пиковый лимитер без lookahead: мгновенная атака, экспоненциальное отпускание.
+/// Peak limiter without lookahead: instant attack, exponential release.
 pub struct Limiter {
     threshold: f32,
     gain: f32,
@@ -149,7 +149,7 @@ impl Limiter {
         }
     }
 
-    /// Возвращает минимальное усиление за блок (для индикатора).
+    /// Returns the minimum gain across the block (for the indicator).
     pub fn process(&mut self, buf: &mut [f32], channels: usize) -> f32 {
         let mut min_gain = 1.0f32;
         for frame in buf.chunks_exact_mut(channels.max(1)) {
@@ -177,7 +177,7 @@ impl Limiter {
     }
 }
 
-/// Состояние callback: всё выделено заранее при создании потока.
+/// Callback state: everything is preallocated when the stream is created.
 pub struct CallbackState {
     pub cons: HeapCons<f32>,
     spare: HeapCons<f32>,
@@ -188,7 +188,7 @@ pub struct CallbackState {
     pub scratch: Vec<f32>,
     pub mono: Vec<f32>,
     pub channels: usize,
-    /// Фиксируется при создании потока, чтобы смена настроек не затронула уже открытый вывод.
+    /// Fixed when the stream is created so setting changes do not affect the already-open output.
     pub(super) bit_perfect: bool,
     pub(super) dop: bool,
     pub(super) output_revision: u64,
@@ -233,7 +233,7 @@ impl CallbackState {
             seen_flush,
             gain: shared.volume.load().clamp(0.0, 1.0) * db_to_lin(shared.pre_gain_db.load()),
             pause_gain: if paused { 0.0 } else { 1.0 },
-            // ~10 мс плавного входа/выхода из паузы.
+            // ~10 ms fade when pausing or resuming.
             pause_step: 1.0 / (0.010 * sample_rate.max(1) as f32),
             crossfeed_low: [0.0; 2],
             crossfeed_alpha: 1.0 - (-std::f32::consts::TAU * 700.0 / sample_rate.max(1) as f32).exp(),
@@ -242,7 +242,7 @@ impl CallbackState {
         }
     }
 
-    /// Заполнить `out` (interleaved f32). Конвертация в формат устройства — снаружи.
+    /// Fill `out` (interleaved f32). Device format conversion happens outside this function.
     pub fn render(&mut self, out: &mut [f32]) {
         let sh = &*self.shared;
         sh.callbacks.fetch_add(1, Ordering::Relaxed);
@@ -284,7 +284,7 @@ impl CallbackState {
             if !paused && sh.boundary.load(Ordering::Acquire) == READY {
                 let remaining = self.cons.occupied_len();
                 if remaining > 0 {
-                    // Доводим DSP до границы, даже если она внутри блока устройства.
+                    // Process DSP up to the boundary even when it falls inside a device block.
                     len = len.min(remaining);
                 } else if sh
                     .boundary
@@ -314,12 +314,12 @@ impl CallbackState {
             let frames_got = got / ch;
             sh.frames_played.fetch_add(frames_got as u64, Ordering::Relaxed);
 
-            // Метр до DSP.
+            // Pre-DSP meter.
             let pre = block.iter().fold(0.0f32, |m, s| m.max(s.abs()));
             sh.peak_pre.fetch_max(pre);
 
             if !direct {
-                // Предусиление + громкость, плавно (без щелчков).
+                // Smooth preamp gain and volume changes to avoid clicks.
                 let target_gain = sh.volume.load().clamp(0.0, 1.0) * db_to_lin(sh.pre_gain_db.load());
                 let step = (target_gain - self.gain) / (len / ch).max(1) as f32;
                 for frame in block.chunks_exact_mut(ch) {
@@ -357,7 +357,7 @@ impl CallbackState {
                 }
             }
 
-            // Пауза: плавный выход/вход.
+            // Pause: fade out or in.
             if !self.bit_perfect && (paused || self.pause_gain < 1.0) {
                 for frame in block.chunks_exact_mut(ch) {
                     if paused {
@@ -393,7 +393,7 @@ impl CallbackState {
                 sh.clip_events.fetch_add(1, Ordering::Relaxed);
             }
 
-            // Копия для анализатора (моно), без ожидания: лишнее отбрасывается.
+            // Nonblocking mono copy for the analyzer; discard excess samples.
             let frames = len / ch;
             let mono = &mut self.mono[..frames];
             for (m, frame) in mono.iter_mut().zip(block.chunks_exact(ch)) {
@@ -579,7 +579,7 @@ mod tests {
         sh.paused.store(true, Ordering::Relaxed);
         prod.push_slice(&[0.5f32; 4096]);
         let mut out = vec![0.0; 1024];
-        cb.render(&mut out); // плавный выход
+        cb.render(&mut out); // fade out
         cb.render(&mut out);
         assert!(out.iter().all(|s| *s == 0.0));
         let left = cb.cons.occupied_len();

@@ -1,4 +1,4 @@
-//! Импорт и экспорт M3U/M3U8 с относительными путями.
+//! Import and export M3U/M3U8 with relative paths.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -7,11 +7,11 @@ use anyhow::{Context, Result};
 
 const MAX_PLAYLIST_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Относительный путь от каталога `base` к `target` (оба абсолютные).
+/// Relative path from directory `base` to `target` (both absolute).
 pub fn relative_path(base: &Path, target: &Path) -> Option<PathBuf> {
     let b: Vec<Component> = base.components().collect();
     let t: Vec<Component> = target.components().collect();
-    // Разные диски/префиксы (Windows) — относительный путь невозможен.
+    // Different drives or prefixes on Windows cannot have a relative path.
     if b.first() != t.first() {
         return None;
     }
@@ -32,11 +32,11 @@ pub struct ExportItem<'a> {
     pub label: String,
 }
 
-/// Экспорт: `#EXTM3U` + `#EXTINF`, пути относительно файла плейлиста, разделитель `/`.
+/// Export: `#EXTM3U` + `#EXTINF`, paths relative to the playlist file with `/` separators.
 pub fn export(m3u_path: &Path, items: &[ExportItem]) -> Result<()> {
     let base = m3u_path.parent().unwrap_or(Path::new("."));
-    // Папка должна существовать до канонизации, иначе базовый путь не совпадёт
-    // с каноническими путями треков (например, /var → /private/var на macOS).
+    // The folder must exist before canonicalization so the base path matches
+    // canonical track paths (for example, /var → /private/var on macOS).
     fs::create_dir_all(base).with_context(|| format!("создание {}", base.display()))?;
     let base = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
     let mut text = String::from("#EXTM3U\n");
@@ -57,7 +57,7 @@ pub fn export(m3u_path: &Path, items: &[ExportItem]) -> Result<()> {
     crate::config::write_atomic(m3u_path, text.as_bytes())
 }
 
-/// Импорт: возвращает (существующие файлы, пропущенные строки).
+/// Import returns (existing files, skipped lines).
 pub fn import(m3u_path: &Path) -> Result<(Vec<PathBuf>, Vec<String>)> {
     let bytes = crate::file_io::read_limited(m3u_path, MAX_PLAYLIST_BYTES)
         .with_context(|| format!("чтение {}", m3u_path.display()))?;
