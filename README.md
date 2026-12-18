@@ -47,7 +47,7 @@ The release includes `SHA256SUMS.txt` for all three downloads.
 | --- | --- |
 | Windows x64 | Open `xx-player.exe` or run `.\xx-player.exe` in PowerShell. |
 | macOS 11+ (Apple Silicon and Intel) | Extract `xx-player-macOS-universal.zip`. In the **XX Player** folder, open **XX Player.app** in Finder or run `./xx-player` in Terminal. The app has no Apple Developer ID signature or notarization. |
-| Linux x86-64 | Extract `xx-player-linux-x86_64.tar.gz`, enter `xx-player-linux-x86_64`, and run `./xx-player`. This binary requires glibc 2.43 or later and `libasound.so.2`. For older systems, [build from source](#linux). |
+| Linux x86-64 | Extract `xx-player-linux-x86_64.tar.gz`, enter `xx-player-linux-x86_64`, and run `./xx-player`. This binary requires glibc 2.39 or later and `libasound.so.2`. For older systems, [build from source](#linux). |
 
 If you have the source code, [install the build dependencies](#build-from-source) and run
 `cargo run --release --locked` from the project root.
