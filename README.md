@@ -38,14 +38,16 @@ Local playback works offline. Network access is off by default.
 | :---: | :---: |
 | [![Track list with FLAC quality, duration, and the currently playing track](images/all-tracks.png)](images/all-tracks.png) | [![Library, audio, appearance, and visualizer settings in the mint theme](images/settings.png)](images/settings.png) |
 
-**Cassette** · Playback-synchronized reels, an embedded test cover, and independent stereo peak meters.
+**Cassette** · Reference-proportioned pixel-art deck, printed album artwork, moving tape and real-time stereo meters.
 
 [![Cassette deck during playback with embedded artwork](images/cassette.png)](images/cassette.png)
 
-Additional captures: [paused](images/cassette-paused.png) · [no artwork](images/cassette-no-art.png) ·
-[pink palette](images/cassette-pink.png) · [100×30 terminal](images/cassette-small.png).
-These PNGs reproduce the actual colored ANSI output of the release binary in an isolated
-pseudoterminal using synthetic audio and artwork; they are not mockups or native-GUI screenshots.
+Additional captures: [another album](images/cassette-alternate.png) · [paused](images/cassette-paused.png) ·
+[no artwork](images/cassette-no-art.png) · [pink palette](images/cassette-pink.png) ·
+[100×30 terminal](images/cassette-small.png) · [Unicode fallback](images/cassette-fallback.png).
+These captures replay actual ANSI and Kitty graphics emitted by the release binary in an isolated
+pseudoterminal using synthetic audio and original synthetic artwork. They are not mockups or
+native-GUI screenshots.
 
 ## Quick start
 
@@ -353,10 +355,12 @@ loaded cover (embedded, folder, manual, or permitted online art); missing or dis
 use a themed label. The two hubs rotate at different speeds as the tape transfers between
 reels, without changing audio. In **Settings → Appearance → Cassette animation**, select
 **Full**, **Reduced**, or **Off**. The visualizer's **Reduce motion** setting also freezes the hubs,
-while the tape fill and counter still follow playback. The deck uses a composited Unicode
-half-block surface rather than terminal-specific graphics uploads, so it works in truecolor
-and 16-color terminals, including Ghostty, Kitty, WezTerm, and Windows Terminal. Auto frame
-rate targets 30 FPS for Cassette; fixed FPS settings are honored.
+while the tape fill and counter still follow playback. On terminals implementing Kitty Unicode
+image placeholders (such as Kitty and Ghostty), the deck uses a cached high-resolution procedural
+raster at the detected cell aspect ratio; only the moving mechanical tile is retransmitted on
+animation frames. Kitty compression is used when supported. Other graphics backends, text art,
+and 16-color terminals use a composited Unicode half-block fallback to avoid redraw flicker.
+Auto frame rate targets 30 FPS for Cassette; fixed FPS settings are honored.
 
 Under **Settings → Visualizer → Frame rate**, **Auto** is the default. It targets up to 60 FPS
 during the demo and active playback on the main, mini, and EQ screens. The target drops to 30 FPS

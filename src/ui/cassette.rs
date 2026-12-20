@@ -1,6 +1,6 @@
-//! A layered half-block cassette: a cached, cropped label and plastic shell, with
-//! independent, playback-clocked tape packs and hubs composited over the label.
-//! No terminal image uploads or audio-path work are needed to animate the deck.
+//! Reference-proportioned cassette with cached pixel-art housing and printed
+//! artwork, independently animated tape packs and a Unicode fallback.
+mod raster;
 
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -8,15 +8,24 @@ use std::time::{Duration, Instant};
 
 use image::{RgbaImage, imageops};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Rect, Size};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::BorderType;
 use ratatui::widgets::Paragraph;
+use ratatui_image::{
+    FontSize, Image,
+    picker::{Capability, Picker, ProtocolType},
+    protocol::{Protocol, kitty::Kitty},
+};
+use std::sync::atomic::{AtomicU32, Ordering};
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, fmt_time};
 use crate::audio::PlayState;
 use crate::config::{CassetteMotion, ImageMode, OutputMode};
-use crate::ui::draw::{block, spectrum, truncate};
+use crate::ui::art::{Backend, choose_backend};
+use crate::ui::draw::{block, truncate};
 use crate::ui::mouse::Target;
 use crate::ui::theme::{Theme, th};
 
@@ -132,29 +141,54 @@ struct CacheKey {
     mode: ImageMode,
     scheme: crate::config::ColorScheme,
     truecolor: bool,
-}
-
-#[derive(Clone, Copy)]
-struct ReelPixel {
-    index: usize,
-    radius: f32,
-    angle: f32,
+    native: bool,
+    compress: bool,
+    cell: (u16, u16),
 }
 
 struct Surface {
     key: CacheKey,
-    base: Vec<Color>,
-    reels: Vec<Option<ReelPixel>>,
+    face: raster::Face,
+    pixels: RgbaImage,
+    native: Option<NativeDeck>,
+    last: Option<([f32; 2], [f32; 2])>,
+    fallback: Option<RgbaImage>,
 }
 
-#[derive(Default)]
+// Use a stable, bounded set of image IDs; the animated tile replaces the old
+// image instead of allocating a terminal image on every redraw.
+static NEXT_ID: AtomicU32 = AtomicU32::new(0x5858_0100);
+struct Tile {
+    rect: Rect,
+    id: u32,
+    moving: bool,
+    protocol: Protocol,
+}
+struct NativeDeck {
+    tiles: Vec<Tile>,
+    tmux: bool,
+    compress: bool,
+}
+
 pub struct Cassette {
+    image_ids: u32,
     motion: Motion,
     surface: Option<Surface>,
     meter_peak: [f32; 2],
     meter_tick: Option<Instant>,
 }
 
+impl Default for Cassette {
+    fn default() -> Self {
+        Self {
+            image_ids: NEXT_ID.fetch_add(64, Ordering::Relaxed),
+            motion: Motion::default(),
+            surface: None,
+            meter_peak: [0.0; 2],
+            meter_tick: None,
+        }
+    }
+}
 impl Cassette {
     pub fn invalidate(&mut self) {
         self.surface = None;
@@ -219,6 +253,7 @@ fn color(c: Rgb, truecolor: bool) -> Color {
 fn rgb(c: Color) -> Rgb {
     match c {
         Color::Rgb(r, g, b) => [r, g, b],
+        Color::Black => [0, 0, 0],
         Color::White => [240, 240, 240],
         Color::Red | Color::LightRed => [245, 55, 55],
         Color::Green | Color::LightGreen => [65, 235, 65],
@@ -244,200 +279,209 @@ fn crop(cover: &RgbaImage, w: u32, h: u32) -> Option<RgbaImage> {
     Some(imageops::resize(&view, w, h, imageops::FilterType::Triangle))
 }
 
-fn dist(x: f32, y: f32, cx: f32, cy: f32) -> f32 {
-    (x - cx).hypot(y - cy)
+// Text is real Unicode (including CJK and Cyrillic), not baked into a bitmap.
+// Split the native image at cell boundaries around the printed text strips.
+#[derive(Clone, Copy)]
+struct Labels {
+    paper: Rect,
+    left: Rect,
+    right: Rect,
+    mechanism: Rect,
 }
-
-// Coordinates are in a 100 × 64 physical face rather than character cells.
-fn shell(x: f32, y: f32, accent: Rgb, label: Rgb) -> Rgb {
-    let edge = x.min(100.0 - x).min(y).min(64.0 - y);
-    let corner = x.min(100.0 - x) + y.min(64.0 - y);
-    if corner < 4.0 {
-        return gray(12);
-    }
-    if edge < 1.5 || corner < 5.5 {
-        return gray(180);
-    }
-    if edge < 3.0 {
-        return gray(39);
-    }
-    if edge < 4.0 {
-        return gray(100);
-    }
-    // A recessed sticker, paper inscription, and contrasting lower legend.
-    let mut c = if (6.0..94.0).contains(&x) && (5.0..50.0).contains(&y) {
-        if y < 16.0 {
-            gray(if y > 15.0 || (y - 10.0).abs() < 0.45 { 152 } else { 230 })
-        } else if y < 46.5 {
-            label
-        } else {
-            gray(29)
-        }
+fn labels(w: u16, h: u16) -> Labels {
+    let x = |p: f32| (w as f32 * p / raster::WIDTH).round() as u16;
+    let y = |p: f32| (h as f32 * p / raster::HEIGHT).round() as u16;
+    let paper = if w >= 25 && h >= 9 {
+        Rect::new(x(65.0), y(59.0).max(1), x(494.0) - x(65.0), if h >= 12 { 2 } else { 1 })
     } else {
-        gray(if (y as u32).is_multiple_of(3) { 50 } else { 33 })
+        Rect::default()
     };
-    // Dark inspection window, with calibration markings and a visible tape path.
-    if (17.0..83.0).contains(&x) && (21.5..44.5).contains(&y) {
-        let rim = (x - 17.0).min(83.0 - x).min(y - 21.5).min(44.5 - y);
-        c = if rim < 0.9 {
-            gray(148)
-        } else if rim < 1.8 {
-            gray(49)
-        } else if (y - 40.0).abs() < 0.55 || (y - 26.0).abs() < 0.35 {
-            gray(104)
-        } else if (x - 50.0).abs() < 0.65 && (29.0..38.0).contains(&y) {
-            gray(175)
-        } else if (y - 28.0).abs() < 0.85 && (x as u32).is_multiple_of(5) {
-            gray(113)
-        } else {
-            gray(if (y as u32).is_multiple_of(3) { 26 } else { 14 })
-        };
+    let left = if w >= 44 && h >= 15 {
+        Rect::new(x(50.0), y(282.0), (x(190.0) - x(50.0)).max(12).min(w - x(50.0)), 2)
+    } else {
+        Rect::default()
+    };
+    let right = if !left.is_empty() {
+        Rect::new(x(449.0), left.y, (x(511.0) - x(449.0)).max(6).min(w - x(449.0)), 2)
+    } else {
+        Rect::default()
+    };
+    let mx = (w as f32 * 112.0 / raster::WIDTH).floor() as u16;
+    let my = (h as f32 * 148.0 / raster::HEIGHT).floor() as u16;
+    let mr = (w as f32 * 448.0 / raster::WIDTH).ceil() as u16;
+    let mb = (h as f32 * 265.0 / raster::HEIGHT).ceil() as u16;
+    Labels {
+        paper,
+        left,
+        right,
+        mechanism: Rect::new(mx, my, mr - mx, mb - my),
     }
-    // Lower trapezoidal reinforcement plate, pressure-pad slot and detection holes.
-    if y > 51.0 && y < 62.0 && (x - 50.0).abs() < 22.0 + (y - 51.0) * 0.72 {
-        c = gray(if y < 52.3 || (x - 50.0).abs() > 20.7 + (y - 51.0) * 0.72 {
-            126
-        } else {
-            43
-        });
-        if y > 55.0 && y < 59.0 && (x - 50.0).abs() < 8.0 {
-            c = gray(8);
-        }
-        for cx in [30.5, 69.5] {
-            let d = dist(x, y, cx, 57.5);
-            if d < 3.5 {
-                c = gray(if d > 2.4 { 121 } else { 9 });
+}
+fn pixel_rect(r: Rect, cell: (u16, u16)) -> (u32, u32, u32, u32) {
+    let (cw, ch) = (u32::from(cell.0), u32::from(cell.1));
+    (
+        u32::from(r.x) * cw,
+        u32::from(r.y) * ch,
+        u32::from(r.width) * cw,
+        u32::from(r.height) * ch,
+    )
+}
+fn tile_protocol(pixels: RgbaImage, rect: Rect, id: u32, tmux: bool, compress: bool) -> Option<Protocol> {
+    Kitty::new(
+        pixels.into(),
+        Size::new(rect.width, rect.height),
+        id,
+        tmux,
+        compress,
+        false,
+    )
+    .ok()
+    .map(Protocol::Kitty)
+}
+impl NativeDeck {
+    fn new(key: CacheKey, pixels: &RgbaImage, tmux: bool, id_base: u32) -> Option<Self> {
+        let Labels { paper, mechanism, .. } = labels(key.width, key.height);
+        let cuts = [paper, mechanism];
+        let mut rows = vec![0, key.height];
+        for r in cuts {
+            if !r.is_empty() {
+                rows.extend([r.y, r.bottom()]);
             }
         }
-        for cx in [39.0, 61.0] {
-            if (x - cx).abs() < 2.7 && (59.5..62.0).contains(&y) {
-                c = gray(6);
-            }
-        }
-    }
-    if y > 61.5 && (x < 18.0 || x > 82.0) && (x as u32 % 4) < 2 {
-        c = gray(91);
-    }
-    if (x - 12.0).abs() < 2.0 && (y - 48.5).abs() < 0.45 {
-        c = accent;
-    }
-    for (cx, cy) in [(5.0, 5.0), (95.0, 5.0), (5.0, 59.0), (95.0, 59.0), (50.0, 61.0)] {
-        let d = dist(x, y, cx, cy);
-        if d < 2.15 {
-            c = if d > 1.55 {
-                gray(159)
-            } else if (x - cx).abs() < 0.42 || (y - cy).abs() < 0.42 {
-                gray(22)
-            } else {
-                gray(107)
-            };
-        }
-    }
-    c
-}
-
-fn reel(pixel: ReelPixel, radius: f32, phase: f32) -> Rgb {
-    let r = pixel.radius;
-    let a = pixel.angle;
-    if r > 10.9 {
-        return gray(116);
-    }
-    if r > 10.3 {
-        return gray(42);
-    }
-    if r > CORE + 0.5 {
-        if r > radius {
-            return gray(16);
-        }
-        // Stationary magnetic tape pack highlights; no fake audio motion.
-        let groove = ((r * 16.0).sin() * 7.0 + a.sin().abs() * 8.0 + 43.0) as u8;
-        return [groove + 8, groove, groove.saturating_sub(6)];
-    }
-    if r > 4.8 {
-        return gray(155);
-    }
-    if r > 4.1 {
-        return gray(224);
-    }
-    // Six rotating metal teeth cut into the darker hollow of the hub.
-    let tooth = ((a - phase) * 6.0).cos() > 0.12;
-    if r > 2.0 {
-        return gray(if tooth { 215 } else { 39 });
-    }
-    if r > 1.25 {
-        return gray(115);
-    }
-    gray(7)
-}
-
-impl Surface {
-    fn new(key: CacheKey, cover: Option<&RgbaImage>, theme: Theme) -> Self {
-        let w = usize::from(key.width);
-        let h = usize::from(key.height) * 2;
-        let artwork = cover.and_then(|im| {
-            crop(
-                im,
-                ((w as f32 * 0.88).ceil() as u32).max(1),
-                ((h as f32 * 30.5 / 64.0).ceil() as u32).max(1),
-            )
-        });
-        let accent = rgb(theme.accent);
-        let mut base = Vec::with_capacity(w * h);
-        let mut reels = Vec::with_capacity(w * h);
-        for py in 0..h {
-            for px in 0..w {
-                let x = (px as f32 + 0.5) * 100.0 / w as f32;
-                let y = (py as f32 + 0.5) * 64.0 / h as f32;
-                let mut label = if ((x + y * 1.6) as u32 / 9).is_multiple_of(2) {
-                    accent.map(|v| (v as f32 * 0.47) as u8)
-                } else {
-                    gray(if (py % 4) == 0 { 62 } else { 35 })
-                };
-                if let Some(im) = &artwork {
-                    let ix = (((x - 6.0) / 88.0).clamp(0.0, 0.999) * im.width() as f32) as u32;
-                    let iy = (((y - 16.0) / 30.5).clamp(0.0, 0.999) * im.height() as f32) as u32;
-                    let [r, g, b, a] = im.get_pixel(ix, iy).0;
-                    label = [r, g, b].map(|v| ((u16::from(v) * u16::from(a) + 32 * (255 - u16::from(a))) / 255) as u8);
-                    if key.mode == ImageMode::Text {
-                        let lum = (u16::from(label[0]) * 3 + u16::from(label[1]) * 6 + u16::from(label[2])) / 10;
-                        label = gray(lum as u8);
-                    }
+        rows.sort_unstable();
+        rows.dedup();
+        let mut tiles = Vec::new();
+        for band in rows.windows(2) {
+            let (top, bottom) = (band[0], band[1]);
+            let mut cols = vec![0, key.width];
+            for r in cuts {
+                if !r.is_empty() && r.y <= top && r.bottom() >= bottom {
+                    cols.extend([r.x, r.right()]);
                 }
-                base.push(color(shell(x, y, accent, label), key.truecolor));
-                let reel = [30.5, 69.5].into_iter().enumerate().find_map(|(index, cx)| {
-                    let dx = x - cx;
-                    let dy = y - 33.0;
-                    let radius = dx.hypot(dy);
-                    (radius < 11.5).then(|| ReelPixel {
-                        index,
-                        radius,
-                        angle: dy.atan2(dx),
-                    })
+            }
+            cols.sort_unstable();
+            cols.dedup();
+            for col in cols.windows(2) {
+                let rect = Rect::new(col[0], top, col[1] - col[0], bottom - top);
+                let inside = |r: Rect| {
+                    !r.is_empty()
+                        && r.x <= rect.x
+                        && r.right() >= rect.right()
+                        && r.y <= rect.y
+                        && r.bottom() >= rect.bottom()
+                };
+                if inside(paper) {
+                    continue;
+                }
+                let (x, y, w, h) = pixel_rect(rect, key.cell);
+                let image = imageops::crop_imm(pixels, x, y, w, h).to_image();
+                let id = id_base + tiles.len() as u32;
+                tiles.push(Tile {
+                    rect,
+                    id,
+                    moving: inside(mechanism),
+                    protocol: tile_protocol(image, rect, id, tmux, key.compress)?,
                 });
-                reels.push(reel);
             }
         }
-        Self { key, base, reels }
-    }
-
-    fn pixel(&self, index: usize, radii: [f32; 2], phase: [f32; 2]) -> Color {
-        self.reels[index].map_or(self.base[index], |p| {
-            color(reel(p, radii[p.index], phase[p.index]), self.key.truecolor)
+        Some(Self {
+            tiles,
+            tmux,
+            compress: key.compress,
         })
     }
-
-    fn render(&self, f: &mut Frame, area: Rect, radii: [f32; 2], phase: [f32; 2]) {
-        let w = area.width as usize;
-        for y in 0..area.height {
-            for x in 0..area.width {
-                let i = (y as usize * 2) * w + x as usize;
-                if let Some(cell) = f.buffer_mut().cell_mut((area.x + x, area.y + y)) {
-                    cell.set_symbol("▀")
-                        .set_fg(self.pixel(i, radii, phase))
-                        .set_bg(self.pixel(i + w, radii, phase));
+    fn update(&mut self, key: CacheKey, face: &raster::Face, radii: [f32; 2], phase: [f32; 2]) {
+        let (w, h) = (
+            u32::from(key.width) * u32::from(key.cell.0),
+            u32::from(key.height) * u32::from(key.cell.1),
+        );
+        for tile in &mut self.tiles {
+            if tile.moving {
+                let im = raster::frame(face, w, h, pixel_rect(tile.rect, key.cell), radii, phase);
+                if let Some(protocol) = tile_protocol(im, tile.rect, tile.id, self.tmux, self.compress) {
+                    tile.protocol = protocol;
                 }
             }
         }
+    }
+    fn render(&self, f: &mut Frame, area: Rect) {
+        for tile in &self.tiles {
+            let mut r = tile.rect;
+            r.x += area.x;
+            r.y += area.y;
+            f.render_widget(Image::new(&tile.protocol), r);
+        }
+    }
+}
+impl Surface {
+    fn new(key: CacheKey, cover: Option<&RgbaImage>, theme: Theme, tmux: bool, id_base: u32) -> Self {
+        let face = raster::Face::new(cover, rgb(theme.accent), rgb(theme.bg), key.mode == ImageMode::Text);
+        let (w, h) = (
+            u32::from(key.width) * u32::from(key.cell.0),
+            u32::from(key.height) * u32::from(key.cell.1),
+        );
+        let pixels = raster::frame(&face, w, h, (0, 0, w, h), radii(0.5), [0.0, 0.4]);
+        let native = if key.native {
+            NativeDeck::new(key, &pixels, tmux, id_base)
+        } else {
+            None
+        };
+        Self {
+            key,
+            face,
+            pixels,
+            native,
+            last: None,
+            fallback: None,
+        }
+    }
+    fn render(&mut self, f: &mut Frame, area: Rect, radii: [f32; 2], phase: [f32; 2]) {
+        let changed = self.last != Some((radii, phase));
+        if let Some(native) = &mut self.native {
+            if changed {
+                native.update(self.key, &self.face, radii, phase);
+            }
+            native.render(f, area);
+        } else {
+            if changed || self.fallback.is_none() {
+                // Only regenerate the mechanics. Downsample the cached pixel-art
+                // face to two vertical pixels per character for Unicode terminals.
+                let region = pixel_rect(labels(self.key.width, self.key.height).mechanism, self.key.cell);
+                let (x, y, _, _) = region;
+                let moving = raster::frame(
+                    &self.face,
+                    self.pixels.width(),
+                    self.pixels.height(),
+                    region,
+                    radii,
+                    phase,
+                );
+                let half = self.fallback.get_or_insert_with(|| {
+                    raster::halfblocks(&self.pixels, u32::from(area.width), u32::from(area.height) * 2)
+                });
+                let m = labels(self.key.width, self.key.height).mechanism;
+                let moving = raster::halfblocks(&moving, u32::from(m.width), u32::from(m.height) * 2);
+                imageops::replace(
+                    half,
+                    &moving,
+                    i64::from(x / self.key.cell.0 as u32),
+                    i64::from(y / self.key.cell.1 as u32 * 2),
+                );
+            }
+            let im = self.fallback.as_ref().unwrap();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    let pixel = |dy: u32| {
+                        let [r, g, b, _] = im.get_pixel(u32::from(x), u32::from(y) * 2 + dy).0;
+                        color([r, g, b], self.key.truecolor)
+                    };
+                    if let Some(cell) = f.buffer_mut().cell_mut((area.x + x, area.y + y)) {
+                        cell.set_symbol("▀").set_fg(pixel(0)).set_bg(pixel(1));
+                    }
+                }
+            }
+        }
+        self.last = Some((radii, phase));
     }
 }
 
@@ -452,8 +496,8 @@ fn text(f: &mut Frame, area: Rect, x: u16, y: u16, value: &str, style: Style) {
 
 fn meter(label: &str, level: f32, peak: f32, width: u16, theme: Theme) -> Line<'static> {
     let db = |v: f32| if v > 1e-6 { 20.0 * v.log10() } else { -120.0 };
-    let slots = width.saturating_sub(9).max(1) as usize;
-    let scale = |v: f32| (((db(v) + 60.0) / 63.0).clamp(0.0, 1.0) * slots as f32).round() as usize;
+    let slots = width.saturating_sub(9).clamp(1, 16) as usize;
+    let scale = |v: f32| (((db(v) + 40.0) / 43.0).clamp(0.0, 1.0) * slots as f32).round() as usize;
     let lit = scale(level);
     let held = scale(peak);
     let mut spans = vec![Span::styled(format!("{label} "), Style::default().fg(theme.dim))];
@@ -461,9 +505,9 @@ fn meter(label: &str, level: f32, peak: f32, width: u16, theme: Theme) -> Line<'
         let (glyph, color) = if held > 0 && i == held - 1 {
             ("┃", if peak >= 1.0 { theme.err } else { theme.fg })
         } else if i < lit {
-            ("■", theme.accent)
+            ("▪", theme.fg)
         } else {
-            ("·", theme.faint)
+            ("▫", theme.dim)
         };
         spans.push(Span::styled(glyph, Style::default().fg(color)));
     }
@@ -487,8 +531,7 @@ fn region(area: Rect, y: u16, height: u16) -> Rect {
 
 pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     let theme = th();
-    let heading = format!("XX-90 CASSETTE · {}", app.t("layout_cassette"));
-    let frame = block(&heading);
+    let frame = block("XX-90 CASSETTE").border_type(BorderType::Plain);
     let inner = frame.inner(area);
     f.render_widget(frame, area);
     if inner.is_empty() {
@@ -538,25 +581,53 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) -> bool {
         f.render_widget(Paragraph::new(truncate(&title, inner.width as usize)), inner);
         return track.is_some();
     }
-    let details = if inner.height >= 15 { 4 } else { 2 };
-    let counters = if inner.height >= 9 { 2 } else { 1 };
-    let visual_h = if inner.height >= 24 {
-        5
-    } else if inner.height >= 17 {
+    let picker = app.art.picker.clone().unwrap_or_else(Picker::halfblocks);
+    let FontSize { width: cw, height: ch } = picker.font_size();
+    let cell = (cw.clamp(1, 32), ch.clamp(1, 64));
+    let aspect = (raster::HEIGHT / raster::WIDTH) * f32::from(cell.0) / f32::from(cell.1);
+    let image_mode = app.settings.appearance.images;
+    let native = theme.truecolor
+        && !app.output_picker
+        && matches!(
+            choose_backend(image_mode, app.art.detected()),
+            Backend::Graphics(ProtocolType::Kitty)
+        );
+    // The reference leaves a small margin around its wide body, a two-line
+    // counter, a separate analyzer/meter row and a four-line information block.
+    let details = if inner.height >= 28 {
+        4
+    } else if inner.height >= 15 {
         3
+    } else {
+        2
+    };
+    let counters = if inner.height >= 9 { 2 } else { 1 };
+    let visual_h = if inner.height >= 42 {
+        7
+    } else if inner.height >= 32 {
+        5
+    } else if inner.height >= 19 {
+        2
     } else {
         0
     };
-    let available = inner.height.saturating_sub(details + counters + visual_h);
-    // Fit a 100:64 face to a 2:1 character cell, with a bound on cache size.
+    let top = if inner.height >= 36 {
+        2
+    } else if inner.height >= 28 {
+        1
+    } else {
+        0
+    };
+    let gap = if inner.height >= 40 { 1 } else { 0 };
+    let available = inner.height.saturating_sub(details + counters + visual_h + top + gap);
     let width = inner
         .width
-        .saturating_sub(2)
+        .saturating_sub(if inner.width >= 45 { 4 } else { 2 })
         .min(180)
-        .min((f32::from(available) * 3.125).floor() as u16);
-    let height = ((f32::from(width) / 3.125).round() as u16).max(1).min(available);
-    let body = Rect::new(inner.x + (inner.width - width) / 2, inner.y, width, height);
-    let image_mode = app.settings.appearance.images;
+        .min((f32::from(available) / aspect).floor() as u16);
+    let height = ((f32::from(width) * aspect).round() as u16).max(1).min(available);
+    let body = Rect::new(inner.x + (inner.width - width) / 2, inner.y + top, width, height);
+    let id_base = app.cassette.image_ids;
     let cover = if image_mode == ImageMode::Off {
         None
     } else {
@@ -569,82 +640,84 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) -> bool {
         mode: image_mode,
         scheme: theme.scheme,
         truecolor: theme.truecolor,
+        native: native && width >= 25 && height >= 9,
+        compress: picker.capabilities().contains(&Capability::KittyCompression),
+        cell,
     };
     if !body.is_empty() {
         if app.cassette.surface.as_ref().is_none_or(|s| s.key != key) {
-            app.cassette.surface = Some(Surface::new(key, cover.map(|(_, im)| im), theme));
+            app.cassette.surface = Some(Surface::new(
+                key,
+                cover.map(|(_, im)| im),
+                theme,
+                picker.tmux_detected(),
+                id_base,
+            ));
         }
-        let surface = app.cassette.surface.as_ref().unwrap();
-        surface.render(f, body, radii(p), app.cassette.motion.phase);
-        if width >= 25 && height >= 9 {
-            let ink = Style::default()
-                .fg(color(gray(28), theme.truecolor))
-                .bg(color(gray(230), theme.truecolor));
-            let x = (width / 15).max(2);
-            let y = ((height as f32 * 0.09).ceil() as u16).max(1);
+        app.cassette
+            .surface
+            .as_mut()
+            .unwrap()
+            .render(f, body, radii(p), app.cassette.motion.phase);
+        let Labels { paper, left, right, .. } = labels(width, height);
+        let ink = Style::default()
+            .fg(color(gray(21), theme.truecolor))
+            .bg(color(gray(235), theme.truecolor));
+        let panel_text = |f: &mut Frame, r: Rect, row: u16, value: &str, style: Style, center: bool| {
+            if r.is_empty() || row >= r.height {
+                return;
+            }
+            let val = truncate(value, r.width as usize);
+            let used = UnicodeWidthStr::width(val.as_str()) as u16;
+            let pad = if center { (r.width - used) / 2 } else { 0 };
+            // Clear the entire paper row; no graphics placeholders beneath it.
+            text(f, body, r.x, r.y + row, &" ".repeat(r.width as usize), style);
+            text(f, body, r.x + pad, r.y + row, &val, style);
+        };
+        if !paper.is_empty() {
             let album = track
                 .as_ref()
                 .filter(|t| !t.album.is_empty())
                 .map_or("XX AUDIO", |t| t.album.as_str());
-            let label_width = width.saturating_sub(x * 2) as usize;
-            text(
-                f,
-                body,
-                x,
-                y,
-                &truncate(&format!("SIDE A  {}", album.to_uppercase()), label_width),
-                ink.bold(),
-            );
-            if height >= 12 {
-                text(
-                    f,
-                    body,
-                    x,
-                    y + 1,
-                    &truncate(&format!("        {}", title.to_uppercase()), label_width),
-                    ink,
-                );
-            }
-            if width >= 43 && height >= 13 {
-                let legend = Style::default()
-                    .fg(color(gray(217), theme.truecolor))
-                    .bg(color(gray(29), theme.truecolor));
-                let y = (height as f32 * 0.75) as u16;
-                text(f, body, x, y, "TYPE I · NORMAL BIAS", legend);
-                text(f, body, width.saturating_sub(14), y, "C-90  STEREO", legend.bold());
-            }
+            let first = if paper.width >= 18 {
+                let a = truncate(&album.to_uppercase(), paper.width.saturating_sub(14) as usize);
+                let padding = (paper.width.saturating_sub(UnicodeWidthStr::width(a.as_str()) as u16)) / 2;
+                format!("SIDE A{}{}", " ".repeat(padding.saturating_sub(6) as usize), a)
+            } else {
+                album.to_uppercase()
+            };
+            panel_text(f, paper, 0, &first, ink, false);
+            panel_text(f, paper, 1, &title.to_uppercase(), ink, true);
         } else if height >= 3 && width >= 9 {
-            // At thumbnail sizes the raster cannot resolve individual hub teeth.
             let glyphs = ["◴", "◷", "◶", "◵"];
-            for (i, cx) in [0.305, 0.695].into_iter().enumerate() {
+            for (i, cx) in [0.298, 0.696].into_iter().enumerate() {
                 let step = (app.cassette.motion.phase[i] / TAU * 4.0) as usize % 4;
                 text(
                     f,
                     body,
                     (width as f32 * cx) as u16,
-                    height / 2,
+                    (height as f32 * 0.46) as u16,
                     glyphs[step],
                     Style::default().fg(Color::White).bg(Color::Black),
                 );
             }
         }
-    }
-    let counter_y = height;
-    let counter = region(inner, counter_y, 1);
-    let active = (p * counter.width as f32).round() as u16;
-    for x in 0..counter.width {
-        if let Some(cell) = f.buffer_mut().cell_mut((counter.x + x, counter.y)) {
-            cell.set_symbol(if x < active && duration.is_some() { "━" } else { "─" })
-                .set_fg(if x < active && duration.is_some() {
-                    theme.accent
-                } else {
-                    theme.dim
-                });
+        if !left.is_empty() && !key.native {
+            panel_text(f, left, 0, "TYPE I · BIAS", ink, false);
+            panel_text(
+                f,
+                left,
+                1,
+                "XX TAPE SYSTEM",
+                Style::default().fg(color(gray(22), theme.truecolor)).bg(theme.dim),
+                false,
+            );
+            panel_text(f, right, 0, "C-90", ink, true);
+            panel_text(f, right, 1, "STEREO", ink, true);
         }
     }
-    if duration.is_some() && state != PlayState::Stopped && counter.width > 1 {
-        app.mouse.add(counter, Target::Seek);
-    }
+    let counter_y = top + height + gap;
+    let counter = Rect::new(body.x, inner.y + counter_y, body.width, counters);
     let state_label = app.t(match state {
         PlayState::Playing => "cassette_playing",
         PlayState::Paused => "cassette_paused",
@@ -652,49 +725,148 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     });
     let pos_str = fmt_time(displayed_position);
     let dur_str = duration.map_or("--:--".into(), fmt_time);
+    let icon = match state {
+        PlayState::Playing => "▶",
+        PlayState::Paused => "Ⅱ",
+        PlayState::Stopped => "■",
+    };
+    let strip_style = Style::default()
+        .bg(if theme.truecolor {
+            Color::Rgb(30, 30, 30)
+        } else {
+            Color::DarkGray
+        })
+        .fg(theme.fg);
+    for row in 0..counter.height {
+        text(f, counter, 0, row, &" ".repeat(counter.width as usize), strip_style);
+    }
+    let playback = format!(
+        "TAPE {} {pos_str}",
+        if state == PlayState::Playing {
+            "PLAY"
+        } else if state == PlayState::Paused {
+            "PAUSE"
+        } else {
+            "STOP"
+        }
+    );
+    let playback_width = UnicodeWidthStr::width(playback.as_str()) as u16;
+    let bar_width = counter
+        .width
+        .saturating_sub(playback_width + 2)
+        .min(counter.width * 36 / 100);
+    let active = (p * f32::from(bar_width)).round() as u16;
+    for x in 0..bar_width {
+        text(
+            f,
+            counter,
+            x,
+            0,
+            if x < active && duration.is_some() { "▥" } else { "░" },
+            strip_style.fg(if x < active && duration.is_some() {
+                theme.dim
+            } else {
+                theme.faint
+            }),
+        );
+    }
+    text(
+        f,
+        counter,
+        counter.width.saturating_sub(playback_width),
+        0,
+        &playback,
+        strip_style,
+    );
+    if duration.is_some() && state != PlayState::Stopped && counter.width > 1 {
+        app.mouse.add(region(counter, 0, 1), Target::Seek);
+    }
     if counters > 1 {
         let count = pos_str.replace(':', "");
         let end = dur_str.replace(':', "");
-        let icon = match state {
-            PlayState::Playing => "▶",
-            PlayState::Paused => "Ⅱ",
-            PlayState::Stopped => "■",
-        };
         text(
             f,
-            inner,
+            counter,
             0,
-            counter_y + 1,
-            &format!("COUNTER: {count:0>4} / {end:0>4}   A {icon} {state_label}"),
-            Style::default().fg(theme.accent),
+            1,
+            &format!("COUNTER: {count:0>4} / {end:0>4}"),
+            strip_style,
         );
+        let v = format!("A {icon} {state_label}");
+        let vx = counter.width.saturating_sub(UnicodeWidthStr::width(v.as_str()) as u16);
+        if vx >= 23 {
+            text(f, counter, vx, 1, &v, strip_style);
+        }
     }
-    let mut y = counter_y + counters;
+    let extra = inner.height.saturating_sub(counter_y + counters + visual_h + details);
+    let mut y = counter_y + counters + if visual_h > 0 { extra * 2 / 3 } else { 0 };
     if visual_h > 0 {
-        let meter_width = (inner.width / 2).max(18).min(inner.width);
-        let graph_width = inner.width - meter_width;
-        let graph = Rect::new(inner.x, inner.y + y, graph_width, visual_h);
-        let meters = Rect::new(inner.x + graph_width, inner.y + y, meter_width, visual_h);
-        if graph_width > 2 {
-            spectrum(f, app, graph);
+        let graph_width = (body.width * 39 / 100).max(1);
+        let meter_width = (body.width * 38 / 100).max(1);
+        let meters = Rect::new(body.x + body.width * 52 / 100, inner.y + y, meter_width, visual_h);
+        app.update_visual();
+        let bars = &app.analyzer.bars;
+        if !bars.is_empty() {
+            let graph = Rect::new(body.x, inner.y + y, graph_width, visual_h);
+            let accent = if theme.scheme == crate::config::ColorScheme::Black && theme.truecolor {
+                Color::Rgb(166, 230, 158)
+            } else {
+                theme.accent
+            };
+            for x in 0..graph.width {
+                let i = usize::from(x) * bars.len() / usize::from(graph.width);
+                let units = (bars[i].clamp(0.0, 1.0).powf(0.7) * f32::from(graph.height) * 8.0).round() as i32;
+                for row in 0..graph.height {
+                    let sym = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+                        [(units - i32::from(row) * 8).clamp(0, 8) as usize];
+                    if let Some(cell) = f.buffer_mut().cell_mut((graph.x + x, graph.bottom() - 1 - row)) {
+                        cell.set_symbol(sym).set_fg(accent);
+                    }
+                }
+            }
         }
         app.cassette.update_meters(Instant::now(), [app.meter_l, app.meter_r]);
+        let meter_y = visual_h.saturating_sub(3) / 2;
+        if visual_h >= 5 {
+            let guides = if meter_width >= 22 {
+                let a = meter_width.saturating_sub(13) as usize;
+                format!("[-{:>a$}-]  [-   -]", "")
+            } else {
+                format!("[-{:>width$}-]", "", width = meter_width.saturating_sub(4) as usize)
+            };
+            text(
+                f,
+                meters,
+                0,
+                meter_y.saturating_sub(1),
+                &guides,
+                Style::default().fg(theme.dim),
+            );
+            text(f, meters, 0, meter_y + 2, &guides, Style::default().fg(theme.dim));
+        }
         f.render_widget(
             Paragraph::new(meter("L", app.meter_l, app.cassette.meter_peak[0], meter_width, theme)),
-            region(meters, 1, 1),
+            region(meters, meter_y, 1),
         );
         f.render_widget(
             Paragraph::new(meter("R", app.meter_r, app.cassette.meter_peak[1], meter_width, theme)),
-            region(meters, 2, 1),
+            region(meters, meter_y + 1, 1),
         );
         if state == PlayState::Playing && !app.analysis_active && app.meter_l.max(app.meter_r) < 0.001 {
             f.render_widget(
                 Paragraph::new(app.t("cassette_inactive")).style(Style::default().fg(theme.dim)),
-                region(meters, 0, 1),
+                region(meters, visual_h - 1, 1),
             );
         }
-        y += visual_h;
+        y += visual_h + if extra >= 3 { 1 } else { 0 };
     }
+    let info = Rect::new(
+        body.x,
+        inner.y + y.min(inner.height),
+        body.width,
+        inner.height.saturating_sub(y),
+    );
+    let mut y = 0;
     let mode = if app.dop_active() {
         "DoP"
     } else if app.settings.bit_perfect {
@@ -716,24 +888,34 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) -> bool {
     if details >= 4 {
         text(
             f,
-            inner,
+            info,
             0,
             y,
-            &format!("{state_label}  TRK {number}  {mode}{eq}"),
-            Style::default().fg(theme.accent),
+            &format!(
+                "{}  TRK {number}  {mode}{eq}  TAPE MODE",
+                if state == PlayState::Playing && state_label == "PLAYING" {
+                    "PLAY"
+                } else {
+                    state_label
+                }
+            ),
+            Style::default().fg(theme.fg),
         );
         y += 1;
     }
     text(
         f,
-        inner,
+        info,
         0,
         y,
-        &format!("{pos_str} / {dur_str}  {state_label}"),
+        &format!("{pos_str} / {dur_str}"),
         Style::default().fg(theme.dim),
     );
-    text(f, inner, 0, y + 1, &title, Style::default().fg(theme.fg).bold());
-    if details >= 4 {
+    // The full-color deck uses printed uppercase typography; retain the exact
+    // original title in the low-color accessibility fallback.
+    let displayed_title = if theme.truecolor { title.to_uppercase() } else { title };
+    text(f, info, 0, y + 1, &displayed_title, Style::default().fg(theme.fg));
+    if details >= 3 {
         let technical = if let Some(src) = &app.status.source {
             let bits = src
                 .bits_per_sample
@@ -748,7 +930,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) -> bool {
         } else {
             String::new()
         };
-        text(f, inner, 0, y + 2, &technical, Style::default().fg(theme.dim));
+        text(f, info, 0, y + 2, &technical, Style::default().fg(theme.dim));
     }
     track.is_some()
 }
@@ -853,16 +1035,55 @@ mod tests {
                     mode: ImageMode::Auto,
                     scheme,
                     truecolor,
+                    native: false,
+                    compress: false,
+                    cell: (5, 10),
                 };
-                let with = Surface::new(key, Some(&img), theme);
-                let without = Surface::new(key, None, theme);
-                assert_ne!(with.base, without.base);
-                assert_eq!(with.base.len(), 1040);
-                assert!(with.reels.iter().any(Option::is_some));
-                if !truecolor {
-                    assert!(!with.base.iter().any(|c| matches!(c, Color::Rgb(..))));
-                }
+                let with = Surface::new(key, Some(&img), theme, false, 0x58580000);
+                let without = Surface::new(key, None, theme, false, 0x58580000);
+                assert_ne!(with.pixels, without.pixels);
+                assert_eq!(with.pixels.dimensions(), (200, 130));
+                assert_ne!(
+                    raster::frame(&with.face, 200, 130, (60, 45, 80, 40), radii(0.0), [0.0, 0.4]),
+                    raster::frame(&with.face, 200, 130, (60, 45, 80, 40), radii(1.0), [0.3, 1.2])
+                );
             }
         }
+    }
+    #[test]
+    fn high_resolution_tiles_cover_face_without_touching_metadata() {
+        let theme = Theme::new(crate::config::ColorScheme::Black, true);
+        let key = CacheKey {
+            width: 72,
+            height: 29,
+            cover: Some(1),
+            mode: ImageMode::Kitty,
+            scheme: theme.scheme,
+            truecolor: true,
+            native: true,
+            compress: true,
+            cell: (10, 20),
+        };
+        let red = RgbaImage::from_pixel(100, 300, image::Rgba([240, 12, 9, 255]));
+        let blue = RgbaImage::from_pixel(300, 100, image::Rgba([9, 12, 240, 255]));
+        let mut a = Surface::new(key, Some(&red), theme, false, 0x58580000);
+        let b = Surface::new(key, Some(&blue), theme, false, 0x58580000);
+        assert_eq!(a.pixels.get_pixel(20, 300), b.pixels.get_pixel(20, 300));
+        assert_ne!(a.pixels.get_pixel(130, 250), b.pixels.get_pixel(130, 250));
+        let deck = a.native.as_mut().unwrap();
+        let paper = labels(key.width, key.height).paper;
+        let area: u32 = deck
+            .tiles
+            .iter()
+            .map(|t| u32::from(t.rect.width) * u32::from(t.rect.height))
+            .sum();
+        assert_eq!(
+            area,
+            u32::from(key.width) * u32::from(key.height) - u32::from(paper.width) * u32::from(paper.height)
+        );
+        assert_eq!(deck.tiles.iter().filter(|t| t.moving).count(), 1);
+        let ids: Vec<_> = deck.tiles.iter().map(|t| t.id).collect();
+        deck.update(key, &a.face, radii(0.9), [1.3, 2.1]);
+        assert_eq!(ids, deck.tiles.iter().map(|t| t.id).collect::<Vec<_>>());
     }
 }

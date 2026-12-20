@@ -441,7 +441,11 @@ impl Art {
         if std::env::var("XX_PLAYER_NO_GRAPHICS_QUERY").is_ok() {
             return None;
         }
-        Picker::from_query_stdio().ok()
+        Picker::from_query_stdio_with_options(ratatui_image::picker::cap_parser::QueryStdioOptions {
+            kitty_compression: true,
+            ..Default::default()
+        })
+        .ok()
     }
 
     pub fn detected(&self) -> Option<ProtocolType> {

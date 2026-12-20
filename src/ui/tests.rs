@@ -1362,7 +1362,7 @@ fn cassette_metadata_cover_selection_resizing_and_mouse_seek() {
     app.set_layout(LayoutStyle::Hifi);
     render(&mut app, 120, 40);
     app.set_layout(LayoutStyle::Cassette);
-    assert!(render(&mut app, 120, 40).contains("Second track"));
+    assert!(render(&mut app, 120, 40).contains("SECOND TRACK"));
 }
 
 #[test]

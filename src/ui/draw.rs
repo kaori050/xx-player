@@ -191,7 +191,7 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
         super::layouts::deck(f, app, rows[0])
     } else {
         let split = if app.settings.appearance.layout == LayoutStyle::Cassette {
-            44
+            40
         } else {
             56
         };
