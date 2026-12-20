@@ -179,3 +179,13 @@ PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH=<папка с фиктивным alsa.
 ## Следующий этап — идеи
 - Gapless, WASAPI exclusive / hog mode, перестановка треков в плейлисте; удалить заглушку `catalog.rs`.
 - Проверить витрины Qobuz кроме FR/DE; сохранять результаты `verify` в базе.
+
+## Cassette deck layout (2026-12-20)
+- Added Cassette as the eighth layout with the serialized identifier `cassette_deck`; the old `cassette` alias still resolves to 90s Hi-Fi.
+- Cached, aspect-preserving album sticker compositing, graphite shell, tape window, independent rotating hubs, physical tape distribution, mechanical counter, click/drag seeking, actual spectrum and stereo peak meters.
+- Added Full / Reduced / Off animation controls and five-language labels; the global reduced-motion setting freezes hubs while progress remains live.
+- Responsive Unicode half-block rendering supports all eleven palettes and 16-color terminals without image-protocol uploads. Existing mini mode and audio processing are unchanged.
+- Auto frame rate is 30 FPS for the deck. Geometry and cropped artwork are cached and bounded; no cassette work runs in the audio callback.
+- Validation: cargo fmt check, Clippy with warnings denied, release build, five dedicated Cassette/config/UI tests passed. Full suite: 162 passed, 2 ignored, 3 failed locally. Two existing socket tests were denied by the sandbox; the unchanged file-watcher test also failed on a clean HEAD baseline. None of those tests was disabled or modified.
+- Virtual playback smoke check: play, pause, seek and track/sample-rate change passed, 151 callbacks with zero underruns in the measured interval.
+- Captured five frames from the real release binary's ANSI output in an isolated PTY with generated music, including embedded artwork, no artwork, pink palette, 100×30 resize, playing and paused states. Native Ghostty access and the original reference image were unavailable in this environment, so exact reference matching and native-GUI screenshots could not be verified.

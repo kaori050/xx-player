@@ -194,6 +194,7 @@ pub struct App {
     cover_for: Option<PathBuf>,
     cover_gen: u64,
     pub art: Art,
+    pub cassette: crate::ui::cassette::Cassette,
     /// A full terminal clear is required to remove graphics after a screen or layout change.
     pub needs_clear: bool,
     pub keymap: crate::ui::hotkeys::Keymap,
@@ -341,6 +342,7 @@ impl App {
             cover_for: None,
             cover_gen: 0,
             art: Art::default(),
+            cassette: crate::ui::cassette::Cassette::default(),
             needs_clear: false,
             keymap,
             more_menu: None,
@@ -2217,6 +2219,9 @@ impl App {
         if visual.fps != 0 {
             return visual.fps.clamp(5, 60);
         }
+        if self.screen == Screen::Main && self.settings.appearance.layout == LayoutStyle::Cassette {
+            return 30;
+        }
         if !visual.reduce_motion
             && (self.screen == Screen::Demo
                 || (self.status.state == PlayState::Playing
@@ -2288,6 +2293,7 @@ impl App {
 
     pub fn set_layout(&mut self, layout: LayoutStyle) {
         self.settings.appearance.layout = layout;
+        self.cassette.invalidate();
         self.needs_clear = true;
         if layout == LayoutStyle::AlbumBrowser
             && !matches!(self.level().nav, Nav::Albums { .. } | Nav::AlbumTracks { .. })
@@ -2556,6 +2562,14 @@ impl App {
             changed = true;
         }
         changed
+    }
+
+    pub fn cassette_cover(&self) -> Option<(u64, &image::RgbaImage)> {
+        let result = self.cover.as_ref()?;
+        if result.generation != self.cover_gen {
+            return None;
+        }
+        Some((result.generation, result.image.as_deref()?))
     }
 
     pub fn cover_album_key(&self) -> Option<String> {

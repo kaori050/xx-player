@@ -38,6 +38,15 @@ Local playback works offline. Network access is off by default.
 | :---: | :---: |
 | [![Track list with FLAC quality, duration, and the currently playing track](images/all-tracks.png)](images/all-tracks.png) | [![Library, audio, appearance, and visualizer settings in the mint theme](images/settings.png)](images/settings.png) |
 
+**Cassette** · Playback-synchronized reels, an embedded test cover, and independent stereo peak meters.
+
+[![Cassette deck during playback with embedded artwork](images/cassette.png)](images/cassette.png)
+
+Additional captures: [paused](images/cassette-paused.png) · [no artwork](images/cassette-no-art.png) ·
+[pink palette](images/cassette-pink.png) · [100×30 terminal](images/cassette-small.png).
+These PNGs reproduce the actual colored ANSI output of the release binary in an isolated
+pseudoterminal using synthetic audio and artwork; they are not mockups or native-GUI screenshots.
+
 ## Quick start
 
 Download the [latest XX Player release](https://github.com/kaori050/xx-player/releases/latest).
@@ -330,6 +339,7 @@ Press `O` to cycle through the same options. In a narrow window, the layout appe
 | Queue Focus | Library and editable queue side by side. Use `Tab` to switch focus in a wide terminal. |
 | Album Browser | Browse album tabs and their tracklists. Use `←` and `→` or click a tab. |
 | Waveform Deck | Peak waveform of the current track and the next queue entry. Click or drag on the waveform to seek. |
+| Cassette | Retro cassette with the current album cover, playback-synchronized reels and tape winding, counter, spectrum, and stereo meters. Click or drag the counter strip to seek. |
 
 Waveform Deck analyzes the track in the background while its waveform is visible. It reuses the saved
 waveform on later opens. The disk cache occupies at most about 273 KiB. In a narrow window, open **Info**
@@ -337,6 +347,16 @@ to show the waveform.
 
 The eleven palettes are Cyan (default), Green, Black, Pink, Red, Purple, Electric blue, Mint, Amber,
 Tangerine, and Lime. You can also change the language, startup mode, and vinyl animation.
+
+**Cassette** fits its mechanical shell to the available terminal space. Each track uses its own
+loaded cover (embedded, folder, manual, or permitted online art); missing or disabled images
+use a themed label. The two hubs rotate at different speeds as the tape transfers between
+reels, without changing audio. In **Settings → Appearance → Cassette animation**, select
+**Full**, **Reduced**, or **Off**. The visualizer's **Reduce motion** setting also freezes the hubs,
+while the tape fill and counter still follow playback. The deck uses a composited Unicode
+half-block surface rather than terminal-specific graphics uploads, so it works in truecolor
+and 16-color terminals, including Ghostty, Kitty, WezTerm, and Windows Terminal. Auto frame
+rate targets 30 FPS for Cassette; fixed FPS settings are honored.
 
 Under **Settings → Visualizer → Frame rate**, **Auto** is the default. It targets up to 60 FPS
 during the demo and active playback on the main, mini, and EQ screens. The target drops to 30 FPS

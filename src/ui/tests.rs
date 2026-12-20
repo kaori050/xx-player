@@ -1122,6 +1122,7 @@ fn all_color_layout_combinations_render() {
                 }
                 let s = render(&mut app, 140, 40);
                 match l {
+                    LayoutStyle::Cassette => assert!(s.contains("XX-90 CASSETTE"), "{s}"),
                     LayoutStyle::Hifi => assert!(s.contains("XX-90") && s.contains("┏━┓"), "{s}"),
                     LayoutStyle::Minimal => assert!(!s.contains("Винил") && !s.contains("XX-90")),
                     LayoutStyle::QueueFocus => assert!(s.contains(app.t("queue")), "{s}"),
@@ -1148,6 +1149,7 @@ fn layout_cycle_and_lyrics_panel_in_the_library() {
         LayoutStyle::QueueFocus,
         LayoutStyle::AlbumBrowser,
         LayoutStyle::WaveformDeck,
+        LayoutStyle::Cassette,
         LayoutStyle::Vinyl,
         LayoutStyle::Hifi,
     ];
@@ -1270,6 +1272,97 @@ fn waveform_layout_renders_the_track_and_seeks_from_the_graph() {
     app.set_layout(LayoutStyle::Hifi);
     app.tick();
     assert!(app.waveform.result.is_none());
+}
+
+#[test]
+fn cassette_metadata_cover_selection_resizing_and_mouse_seek() {
+    use crate::audio::PlayState;
+    use crate::config::{CassetteMotion, LayoutStyle};
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("art.flac");
+    let b = dir.path().join("no-art.flac");
+    let samples = testgen::sine_samples(8_000, 2, 10.0, 440.0, 0.1);
+    let png = testgen::cover_png(64, [236, 70, 29]);
+    testgen::write_flac_with_picture(
+        &a,
+        8_000,
+        16,
+        2,
+        &samples,
+        &[
+            ("ALBUM", "東京 Привет album"),
+            ("TITLE", "A very long title with 日本語 and Cyrillic Привет"),
+            ("ARTIST", "Test artist"),
+        ],
+        Some(&png),
+    )
+    .unwrap();
+    testgen::write_flac_with_picture(
+        &b,
+        8_000,
+        16,
+        2,
+        &samples,
+        &[("ALBUM", "Second album"), ("TITLE", "Second track")],
+        None,
+    )
+    .unwrap();
+    let mut app = App::new(paths(dir.path()), false, false).unwrap();
+    app.add_root(dir.path());
+    super::acceptance::wait_for(&mut app, "tracks", 4, |a| a.tracks.len() == 2);
+    app.screen = Screen::Main;
+    app.set_layout(LayoutStyle::Cassette);
+    let a = app
+        .tracks
+        .iter()
+        .find(|t| t.path.ends_with("art.flac"))
+        .unwrap()
+        .path
+        .clone();
+    let b = app
+        .tracks
+        .iter()
+        .find(|t| t.path.ends_with("no-art.flac"))
+        .unwrap()
+        .path
+        .clone();
+    app.play_queue(vec![a, b], 0);
+    super::acceptance::wait_for(&mut app, "embedded artwork", 5, |a| a.cassette_cover().is_some());
+    app.toggle_pause();
+    super::acceptance::wait_for(&mut app, "pause", 5, |a| a.status.state == PlayState::Paused);
+    for &lang in crate::i18n::Lang::ALL {
+        app.set_language(lang);
+        for &motion in &[CassetteMotion::Off, CassetteMotion::Reduced, CassetteMotion::Full] {
+            app.settings.appearance.cassette_motion = motion;
+            for (w, h) in [(160, 50), (120, 40), (100, 30), (80, 24), (60, 20), (10, 3), (1, 1)] {
+                app.narrow_tab = crate::app::NarrowTab::Info;
+                let frame = render(&mut app, w, h);
+                assert!(!frame.contains("⟨?⟩"));
+                if w >= 100 {
+                    assert!(
+                        frame.contains("XX-90 CASSETTE") && frame.contains("東") && frame.contains("京"),
+                        "{frame}"
+                    );
+                }
+            }
+        }
+    }
+    app.set_language(crate::i18n::Lang::En);
+    app.settings.visual.reduce_motion = true;
+    let frame = render(&mut app, 120, 40);
+    let (_, count_y) = position(&frame, "COUNTER:");
+    assert!(click(&mut app, 102, count_y - 1));
+    super::acceptance::wait_for(&mut app, "cassette seek", 4, |a| a.engine.position() > 6.0);
+    app.play_index(1);
+    super::acceptance::wait_for(&mut app, "second track", 4, |a| {
+        a.status.path.as_ref().is_some_and(|p| p.ends_with("no-art.flac"))
+    });
+    assert!(app.cassette_cover().is_none(), "must not show previous track's cover");
+    app.set_layout(LayoutStyle::Hifi);
+    render(&mut app, 120, 40);
+    app.set_layout(LayoutStyle::Cassette);
+    assert!(render(&mut app, 120, 40).contains("Second track"));
 }
 
 #[test]

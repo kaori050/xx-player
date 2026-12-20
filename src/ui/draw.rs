@@ -19,8 +19,8 @@ use crate::app::{App, Level, NarrowTab, Nav, Screen, fmt_time};
 use crate::audio::PlayState;
 use crate::audio::eq::{self, BAND_COUNT, BAND_HZ, GAIN_MAX_DB};
 use crate::config::{
-    ColorScheme, ControlAlignment, ImageMode, LayoutStyle, LibraryFilter, OutputMode, ReplayGainMode, StartupMode,
-    VinylMotion,
+    CassetteMotion, ColorScheme, ControlAlignment, ImageMode, LayoutStyle, LibraryFilter, OutputMode, ReplayGainMode,
+    StartupMode, VinylMotion,
 };
 use crate::session::Repeat;
 use crate::ui::art::{self, Backend};
@@ -190,7 +190,13 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
     } else if app.settings.appearance.layout == LayoutStyle::WaveformDeck && rows[0].height >= 9 {
         super::layouts::deck(f, app, rows[0])
     } else {
-        let cols = Layout::horizontal([Constraint::Percentage(56), Constraint::Percentage(44)]).split(rows[0]);
+        let split = if app.settings.appearance.layout == LayoutStyle::Cassette {
+            44
+        } else {
+            56
+        };
+        let cols =
+            Layout::horizontal([Constraint::Percentage(split), Constraint::Percentage(100 - split)]).split(rows[0]);
         draw_library(f, app, cols[0]);
         draw_info(f, app, cols[1])
     };
@@ -435,6 +441,7 @@ fn draw_info(f: &mut Frame, app: &mut App, area: Rect) -> bool {
             false
         }
         LayoutStyle::WaveformDeck => super::layouts::waveform(f, app, area),
+        LayoutStyle::Cassette => super::cassette::draw(f, app, area),
     }
 }
 
@@ -1881,6 +1888,13 @@ fn setting_value(app: &App, item: SettingItem) -> String {
                 m.into()
             }
         }
+        SettingItem::CassetteMotion => app
+            .t(match s.appearance.cassette_motion {
+                CassetteMotion::Off => "off",
+                CassetteMotion::Reduced => "cassette_reduced",
+                CassetteMotion::Full => "cassette_full",
+            })
+            .into(),
         SettingItem::Bands => s.visual.bands.to_string(),
         SettingItem::Fps if s.visual.fps == 0 => format!("{} · 30–60 FPS", app.t("auto")),
         SettingItem::Fps => format!("{} fps", s.visual.fps),
@@ -1997,6 +2011,7 @@ fn setting_label(app: &App, item: SettingItem) -> String {
         SettingItem::VolumeAlignment => "set_volume_alignment",
         SettingItem::Images => "set_images",
         SettingItem::VinylMotion => "set_vinyl_motion",
+        SettingItem::CassetteMotion => "set_cassette_motion",
         SettingItem::CoversOnline => "set_covers_online",
         SettingItem::CoverChoose => "more_cover_choose",
         SettingItem::CoverFile => "more_cover_file",
@@ -2087,6 +2102,7 @@ fn setting_note(app: &App, item: SettingItem) -> &'static str {
         SettingItem::Demo => app.t("note_demo"),
         SettingItem::Images => app.t("note_images"),
         SettingItem::VinylMotion => app.t("note_vinyl_motion"),
+        SettingItem::CassetteMotion => app.t("note_cassette_motion"),
         SettingItem::CoversOnline | SettingItem::Network => app.t("note_network"),
         SettingItem::Contact => app.t("note_contact"),
         SettingItem::JamendoKey | SettingItem::ProviderToggle(Provider::Jamendo) => app.t("note_jamendo"),

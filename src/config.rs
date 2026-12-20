@@ -231,6 +231,8 @@ pub enum LayoutStyle {
     QueueFocus,
     AlbumBrowser,
     WaveformDeck,
+    #[serde(rename = "cassette_deck")]
+    Cassette,
 }
 
 impl LayoutStyle {
@@ -242,6 +244,7 @@ impl LayoutStyle {
         Self::QueueFocus,
         Self::AlbumBrowser,
         Self::WaveformDeck,
+        Self::Cassette,
     ];
 
     pub fn label_key(self) -> &'static str {
@@ -253,6 +256,7 @@ impl LayoutStyle {
             Self::QueueFocus => "layout_queue_focus",
             Self::AlbumBrowser => "layout_album_browser",
             Self::WaveformDeck => "layout_waveform_deck",
+            Self::Cassette => "layout_cassette",
         }
     }
 
@@ -285,6 +289,15 @@ pub enum VinylMotion {
     Static,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CassetteMotion {
+    Off,
+    Reduced,
+    #[default]
+    Full,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlAlignment {
@@ -306,6 +319,7 @@ pub struct AppearanceSettings {
     pub volume_alignment: ControlAlignment,
     pub images: ImageMode,
     pub vinyl_motion: VinylMotion,
+    pub cassette_motion: CassetteMotion,
 }
 
 impl Default for AppearanceSettings {
@@ -317,6 +331,7 @@ impl Default for AppearanceSettings {
             volume_alignment: ControlAlignment::Right,
             images: ImageMode::default(),
             vinyl_motion: VinylMotion::default(),
+            cassette_motion: CassetteMotion::default(),
         }
     }
 }
@@ -729,6 +744,21 @@ mod tests {
             assert!(warning.is_none(), "{layout}: {warning:?}");
             assert_eq!(settings.appearance.layout, LayoutStyle::Hifi);
             assert_eq!(settings.appearance.color, ColorScheme::Pink);
+        }
+    }
+
+    #[test]
+    fn cassette_configuration_roundtrips_without_reusing_legacy_alias() {
+        let (mut settings, warning) =
+            Settings::parse_salvage("[appearance]\nlayout = 'cassette_deck'\ncassette_motion = 'reduced'");
+        assert!(warning.is_none());
+        assert_eq!(settings.appearance.layout, LayoutStyle::Cassette);
+        assert_eq!(settings.appearance.cassette_motion, CassetteMotion::Reduced);
+        for motion in [CassetteMotion::Off, CassetteMotion::Reduced, CassetteMotion::Full] {
+            settings.appearance.cassette_motion = motion;
+            let serialized = toml::to_string(&settings).unwrap();
+            assert!(serialized.contains("cassette_deck"));
+            assert_eq!(toml::from_str::<Settings>(&serialized).unwrap(), settings);
         }
     }
 

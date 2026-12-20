@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod acceptance;
 pub mod art;
+pub mod cassette;
 pub mod diagnostics;
 pub mod draw;
 pub mod flac;
@@ -37,6 +38,9 @@ fn animating(app: &App) -> bool {
                 || app.meter_l.max(app.meter_r) > 0.001
                 || app.analyzer.peaks().iter().any(|&p| p > 0.0)
                 || (app.screen == Screen::Main && app.art.shown_at.elapsed() < art::FADE)
+                || (app.screen == Screen::Main
+                    && app.settings.appearance.layout == crate::config::LayoutStyle::Cassette
+                    && app.cassette.settling())
         }
         _ => false,
     }

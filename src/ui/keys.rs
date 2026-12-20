@@ -7,8 +7,8 @@ use crate::app::{App, ItemKind, NarrowTab, Nav, PromptKind, Screen};
 use crate::audio::Command;
 use crate::audio::eq::{BAND_COUNT, GAIN_STEP_DB};
 use crate::config::{
-    ColorScheme, ControlAlignment, ImageMode, LayoutStyle, LibraryFilter, OutputMode, ReplayGainMode, StartupMode,
-    VinylMotion,
+    CassetteMotion, ColorScheme, ControlAlignment, ImageMode, LayoutStyle, LibraryFilter, OutputMode, ReplayGainMode,
+    StartupMode, VinylMotion,
 };
 use crate::i18n::Lang;
 use crate::ui::hotkeys::{ACTIONS, Action, BindError, KeySpec, command_key};
@@ -84,6 +84,7 @@ pub enum SettingItem {
     VolumeAlignment,
     Images,
     VinylMotion,
+    CassetteMotion,
     Language,
     Startup,
     // Visualizer
@@ -151,6 +152,7 @@ pub const SECTIONS: &[(Section, &[SettingItem])] = &[
             SettingItem::VolumeAlignment,
             SettingItem::Images,
             SettingItem::VinylMotion,
+            SettingItem::CassetteMotion,
             SettingItem::Language,
             SettingItem::Startup,
         ],
@@ -1043,6 +1045,13 @@ fn change_setting(app: &mut App, item: SettingItem, d: i32, enter: bool) {
                 d,
             );
             app.needs_clear = true;
+        }
+        SettingItem::CassetteMotion => {
+            s.appearance.cassette_motion = cycle(
+                &[CassetteMotion::Off, CassetteMotion::Reduced, CassetteMotion::Full],
+                s.appearance.cassette_motion,
+                d,
+            );
         }
         SettingItem::Bands => s.visual.bands = (s.visual.bands as i32 + 4 * d).clamp(8, 64) as usize,
         SettingItem::Fps => s.visual.fps = cycle(&[0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60], s.visual.fps, d),
