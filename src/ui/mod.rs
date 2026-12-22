@@ -79,6 +79,36 @@ fn hard_clear(terminal: &mut ratatui::DefaultTerminal) {
     let _ = terminal.draw(|_| {});
 }
 
+/// Keep the last complete screen visible during graphics uploads and the
+/// following placeholder diff. Unsupported terminals ignore DEC mode 2026;
+/// the cassette's double buffer still keeps both image IDs valid there.
+#[derive(Default)]
+struct SynchronizedFrame(bool);
+
+impl SynchronizedFrame {
+    fn begin(&mut self) -> std::io::Result<()> {
+        if !self.0 {
+            self.0 = true;
+            ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::terminal::BeginSynchronizedUpdate)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        if self.0 {
+            ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::terminal::EndSynchronizedUpdate)?;
+            self.0 = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SynchronizedFrame {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
 struct MouseCapture;
 
 impl MouseCapture {
@@ -123,17 +153,36 @@ pub fn run(app: &mut App) -> Result<()> {
             #[cfg(windows)]
             let changed = system_media::tick(&mut media, app) || changed;
             let animated = animating(app);
+            let mut sync = SynchronizedFrame::default();
             // On screen or layout changes, remove graphics (Sixel/Kitty/iTerm2 images persist in cells).
             if app.screen != last_screen || app.needs_clear {
+                if app.cassette.drew_native() {
+                    sync.begin()?;
+                }
                 last_screen = app.screen.clone();
                 app.needs_clear = false;
                 app.art.invalidate();
+                app.cassette.invalidate();
                 hard_clear(&mut terminal);
                 input = true;
             }
             // The final frame completes the fade-out of the cover, meters, and spectrum.
             if input || changed || animated || was_animated {
-                terminal.draw(|f| draw::draw(f, app))?;
+                app.cassette.begin_frame();
+                terminal.try_draw(|f| -> std::io::Result<()> {
+                    draw::draw(f, app);
+                    if app.cassette.drew_native() {
+                        // Render/compress off-screen first. Then send complete
+                        // incoming images before any cell references them.
+                        sync.begin()?;
+                        use std::io::Write;
+                        let mut out = std::io::stdout().lock();
+                        app.cassette.upload_pending(&mut out)?;
+                        out.flush()?;
+                    }
+                    Ok(())
+                })?;
+                sync.finish()?;
                 app.diagnostics.frame(frame_start.elapsed());
             }
             was_animated = animated;
@@ -171,6 +220,9 @@ pub fn run(app: &mut App) -> Result<()> {
     })();
     #[cfg(windows)]
     drop(media);
+    // Free only IDs owned by the cassette, including the inactive bank.
+    let tmux = app.art.picker.as_ref().is_some_and(|p| p.tmux_detected());
+    let _ = app.cassette.release_images(tmux, &mut std::io::stdout());
     ratatui::restore();
     app.shutdown();
     result

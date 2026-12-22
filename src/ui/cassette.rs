@@ -1,6 +1,10 @@
 //! Reference-proportioned cassette with cached pixel-art housing and printed
 //! artwork, independently animated tape packs and a Unicode fallback.
+mod kitty;
 mod raster;
+
+use kitty::{ImageIds, TileFrame};
+use std::io::{self, Write};
 
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -8,17 +12,15 @@ use std::time::{Duration, Instant};
 
 use image::{RgbaImage, imageops};
 use ratatui::Frame;
-use ratatui::layout::{Rect, Size};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::BorderType;
 use ratatui::widgets::Paragraph;
 use ratatui_image::{
-    FontSize, Image,
+    FontSize,
     picker::{Capability, Picker, ProtocolType},
-    protocol::{Protocol, kitty::Kitty},
 };
-use std::sync::atomic::{AtomicU32, Ordering};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, fmt_time};
@@ -155,14 +157,12 @@ struct Surface {
     fallback: Option<RgbaImage>,
 }
 
-// Use a stable, bounded set of image IDs; the animated tile replaces the old
-// image instead of allocating a terminal image on every redraw.
-static NEXT_ID: AtomicU32 = AtomicU32::new(0x5858_0100);
 struct Tile {
     rect: Rect,
-    id: u32,
     moving: bool,
-    protocol: Protocol,
+    frame: TileFrame,
+    // Only the moving tile needs a pixel comparison to suppress identical uploads.
+    moving_pixels: Option<RgbaImage>,
 }
 struct NativeDeck {
     tiles: Vec<Tile>,
@@ -171,7 +171,8 @@ struct NativeDeck {
 }
 
 pub struct Cassette {
-    image_ids: u32,
+    image_ids: ImageIds,
+    drew_native: bool,
     motion: Motion,
     surface: Option<Surface>,
     meter_peak: [f32; 2],
@@ -181,7 +182,8 @@ pub struct Cassette {
 impl Default for Cassette {
     fn default() -> Self {
         Self {
-            image_ids: NEXT_ID.fetch_add(64, Ordering::Relaxed),
+            image_ids: ImageIds::default(),
+            drew_native: false,
             motion: Motion::default(),
             surface: None,
             meter_peak: [0.0; 2],
@@ -192,6 +194,29 @@ impl Default for Cassette {
 impl Cassette {
     pub fn invalidate(&mut self) {
         self.surface = None;
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.drew_native = false;
+    }
+
+    pub(super) fn drew_native(&self) -> bool {
+        self.drew_native
+    }
+
+    /// Upload complete images before Ratatui writes the placeholder diff.
+    /// Uploads do not depend on any particular cell surviving popup rendering.
+    pub(super) fn upload_pending(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.drew_native
+            && let Some(deck) = self.surface.as_mut().and_then(|s| s.native.as_mut())
+        {
+            deck.upload_pending(&mut self.image_ids, out)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_images(&mut self, tmux: bool, out: &mut impl Write) -> io::Result<()> {
+        self.image_ids.release(tmux, out)
     }
 
     fn update_meters(&mut self, now: Instant, levels: [f32; 2]) {
@@ -326,20 +351,9 @@ fn pixel_rect(r: Rect, cell: (u16, u16)) -> (u32, u32, u32, u32) {
         u32::from(r.height) * ch,
     )
 }
-fn tile_protocol(pixels: RgbaImage, rect: Rect, id: u32, tmux: bool, compress: bool) -> Option<Protocol> {
-    Kitty::new(
-        pixels.into(),
-        Size::new(rect.width, rect.height),
-        id,
-        tmux,
-        compress,
-        false,
-    )
-    .ok()
-    .map(Protocol::Kitty)
-}
 impl NativeDeck {
-    fn new(key: CacheKey, pixels: &RgbaImage, tmux: bool, id_base: u32) -> Option<Self> {
+    fn new(key: CacheKey, pixels: &RgbaImage, tmux: bool, ids: &mut ImageIds) -> Option<Self> {
+        let mut staged = *ids;
         let Labels { paper, mechanism, .. } = labels(key.width, key.height);
         let cuts = [paper, mechanism];
         let mut rows = vec![0, key.height];
@@ -375,54 +389,91 @@ impl NativeDeck {
                 }
                 let (x, y, w, h) = pixel_rect(rect, key.cell);
                 let image = imageops::crop_imm(pixels, x, y, w, h).to_image();
-                let id = id_base + tiles.len() as u32;
+                let slot = tiles.len();
+                let id = staged.next(slot)?;
+                let frame = TileFrame::encode(&image, rect, id, tmux, key.compress)?;
+                staged.select(slot);
+                let moving = inside(mechanism);
                 tiles.push(Tile {
                     rect,
-                    id,
-                    moving: inside(mechanism),
-                    protocol: tile_protocol(image, rect, id, tmux, key.compress)?,
+                    moving,
+                    frame,
+                    moving_pixels: moving.then_some(image),
                 });
             }
         }
+        *ids = staged;
         Some(Self {
             tiles,
             tmux,
             compress: key.compress,
         })
     }
-    fn update(&mut self, key: CacheKey, face: &raster::Face, radii: [f32; 2], phase: [f32; 2]) {
+    fn update(
+        &mut self,
+        key: CacheKey,
+        face: &raster::Face,
+        radii: [f32; 2],
+        phase: [f32; 2],
+        ids: &mut ImageIds,
+    ) -> bool {
         let (w, h) = (
             u32::from(key.width) * u32::from(key.cell.0),
             u32::from(key.height) * u32::from(key.cell.1),
         );
-        for tile in &mut self.tiles {
+        for (slot, tile) in self.tiles.iter_mut().enumerate() {
             if tile.moving {
                 let im = raster::frame(face, w, h, pixel_rect(tile.rect, key.cell), radii, phase);
-                if let Some(protocol) = tile_protocol(im, tile.rect, tile.id, self.tmux, self.compress) {
-                    tile.protocol = protocol;
+                if tile.moving_pixels.as_ref() == Some(&im) {
+                    continue;
                 }
+                // Encode the inactive bank completely before choosing it. If
+                // encoding fails, retain the previous visible frame and retry.
+                let Some(id) = ids.next(slot) else {
+                    return false;
+                };
+                let Some(frame) = TileFrame::encode(&im, tile.rect, id, self.tmux, self.compress) else {
+                    return false;
+                };
+                tile.frame = frame;
+                tile.moving_pixels = Some(im);
+                ids.select(slot);
             }
         }
+        true
     }
     fn render(&self, f: &mut Frame, area: Rect) {
         for tile in &self.tiles {
             let mut r = tile.rect;
             r.x += area.x;
             r.y += area.y;
-            f.render_widget(Image::new(&tile.protocol), r);
+            tile.frame.render(r, f.buffer_mut());
         }
+    }
+    fn upload_pending(&mut self, ids: &mut ImageIds, out: &mut impl Write) -> io::Result<()> {
+        for tile in &mut self.tiles {
+            tile.frame.upload(ids, self.tmux, out)?;
+        }
+        Ok(())
     }
 }
 impl Surface {
-    fn new(key: CacheKey, cover: Option<&RgbaImage>, theme: Theme, tmux: bool, id_base: u32) -> Self {
+    fn new(
+        key: CacheKey,
+        cover: Option<&RgbaImage>,
+        theme: Theme,
+        tmux: bool,
+        ids: &mut ImageIds,
+        initial: ([f32; 2], [f32; 2]),
+    ) -> Self {
         let face = raster::Face::new(cover, rgb(theme.accent), rgb(theme.bg), key.mode == ImageMode::Text);
         let (w, h) = (
             u32::from(key.width) * u32::from(key.cell.0),
             u32::from(key.height) * u32::from(key.cell.1),
         );
-        let pixels = raster::frame(&face, w, h, (0, 0, w, h), radii(0.5), [0.0, 0.4]);
+        let pixels = raster::frame(&face, w, h, (0, 0, w, h), initial.0, initial.1);
         let native = if key.native {
-            NativeDeck::new(key, &pixels, tmux, id_base)
+            NativeDeck::new(key, &pixels, tmux, ids)
         } else {
             None
         };
@@ -431,17 +482,18 @@ impl Surface {
             face,
             pixels,
             native,
-            last: None,
+            last: Some(initial),
             fallback: None,
         }
     }
-    fn render(&mut self, f: &mut Frame, area: Rect, radii: [f32; 2], phase: [f32; 2]) {
+    fn render(&mut self, f: &mut Frame, area: Rect, radii: [f32; 2], phase: [f32; 2], ids: &mut ImageIds) {
         let changed = self.last != Some((radii, phase));
         if let Some(native) = &mut self.native {
-            if changed {
-                native.update(self.key, &self.face, radii, phase);
+            if changed && native.update(self.key, &self.face, radii, phase, ids) {
+                self.last = Some((radii, phase));
             }
             native.render(f, area);
+            return;
         } else {
             if changed || self.fallback.is_none() {
                 // Only regenerate the mechanics. Downsample the cached pixel-art
@@ -627,7 +679,8 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) -> bool {
         .min((f32::from(available) / aspect).floor() as u16);
     let height = ((f32::from(width) * aspect).round() as u16).max(1).min(available);
     let body = Rect::new(inner.x + (inner.width - width) / 2, inner.y + top, width, height);
-    let id_base = app.cassette.image_ids;
+    let mut ids = app.cassette.image_ids;
+    let mechanics = (radii(p), app.cassette.motion.phase);
     let cover = if image_mode == ImageMode::Off {
         None
     } else {
@@ -651,14 +704,15 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) -> bool {
                 cover.map(|(_, im)| im),
                 theme,
                 picker.tmux_detected(),
-                id_base,
+                &mut ids,
+                mechanics,
             ));
+            app.cassette.image_ids = ids;
         }
-        app.cassette
-            .surface
-            .as_mut()
-            .unwrap()
-            .render(f, body, radii(p), app.cassette.motion.phase);
+        let cassette = &mut app.cassette;
+        let surface = cassette.surface.as_mut().unwrap();
+        surface.render(f, body, mechanics.0, mechanics.1, &mut cassette.image_ids);
+        cassette.drew_native = surface.native.is_some();
         let Labels { paper, left, right, .. } = labels(width, height);
         let ink = Style::default()
             .fg(color(gray(21), theme.truecolor))
@@ -1039,8 +1093,22 @@ mod tests {
                     compress: false,
                     cell: (5, 10),
                 };
-                let with = Surface::new(key, Some(&img), theme, false, 0x58580000);
-                let without = Surface::new(key, None, theme, false, 0x58580000);
+                let with = Surface::new(
+                    key,
+                    Some(&img),
+                    theme,
+                    false,
+                    &mut ImageIds::default(),
+                    (radii(0.5), [0.0, 0.4]),
+                );
+                let without = Surface::new(
+                    key,
+                    None,
+                    theme,
+                    false,
+                    &mut ImageIds::default(),
+                    (radii(0.5), [0.0, 0.4]),
+                );
                 assert_ne!(with.pixels, without.pixels);
                 assert_eq!(with.pixels.dimensions(), (200, 130));
                 assert_ne!(
@@ -1066,8 +1134,16 @@ mod tests {
         };
         let red = RgbaImage::from_pixel(100, 300, image::Rgba([240, 12, 9, 255]));
         let blue = RgbaImage::from_pixel(300, 100, image::Rgba([9, 12, 240, 255]));
-        let mut a = Surface::new(key, Some(&red), theme, false, 0x58580000);
-        let b = Surface::new(key, Some(&blue), theme, false, 0x58580000);
+        let mut image_ids = ImageIds::default();
+        let mut a = Surface::new(key, Some(&red), theme, false, &mut image_ids, (radii(0.5), [0.0, 0.4]));
+        let b = Surface::new(
+            key,
+            Some(&blue),
+            theme,
+            false,
+            &mut ImageIds::default(),
+            (radii(0.5), [0.0, 0.4]),
+        );
         assert_eq!(a.pixels.get_pixel(20, 300), b.pixels.get_pixel(20, 300));
         assert_ne!(a.pixels.get_pixel(130, 250), b.pixels.get_pixel(130, 250));
         let deck = a.native.as_mut().unwrap();
@@ -1082,8 +1158,10 @@ mod tests {
             u32::from(key.width) * u32::from(key.height) - u32::from(paper.width) * u32::from(paper.height)
         );
         assert_eq!(deck.tiles.iter().filter(|t| t.moving).count(), 1);
-        let ids: Vec<_> = deck.tiles.iter().map(|t| t.id).collect();
-        deck.update(key, &a.face, radii(0.9), [1.3, 2.1]);
-        assert_eq!(ids, deck.tiles.iter().map(|t| t.id).collect::<Vec<_>>());
+        let ids: Vec<_> = deck.tiles.iter().map(|t| t.frame.id).collect();
+        assert!(deck.update(key, &a.face, radii(0.9), [1.3, 2.1], &mut image_ids));
+        for (before, tile) in ids.into_iter().zip(&deck.tiles) {
+            assert_eq!(before.abs_diff(tile.frame.id), u32::from(tile.moving));
+        }
     }
 }
