@@ -1,0 +1,103 @@
+name: Release binaries
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  XX_PLAYER_OUTPUT: "null"
+  XX_PLAYER_NO_GRAPHICS_QUERY: "1"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: target/release/xx-player.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: target/release/xx-player.exe
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: target/release/xx-player --version
+      - name: Package Linux x86-64
+        run: |
+          mkdir -p dist/xx-player-linux-x86_64
+          cp target/release/xx-player README.md dist/xx-player-linux-x86_64/
+          cp -R profiles images dist/xx-player-linux-x86_64/
+          tar -czf dist/xx-player-linux-x86_64.tar.gz -C dist xx-player-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/xx-player-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --target aarch64-apple-darwin
+      - run: cargo build --release --locked --target x86_64-apple-darwin
+      - name: Package universal macOS build
+        run: |
+          mkdir -p dist
+          lipo -create target/aarch64-apple-darwin/release/xx-player target/x86_64-apple-darwin/release/xx-player -output dist/xx-player
+          lipo -verify_arch arm64 x86_64 dist/xx-player
+          codesign --force --sign - dist/xx-player
+          codesign --verify dist/xx-player
+          dist/xx-player --version
+          python3 scripts/package_macos.py dist/xx-player dist/xx-player-macOS-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/xx-player-macOS-universal.zip
+          if-no-files-found: error
+
+  upload:
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Verify and attach release downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          cd dist
+          sha256sum xx-player.exe xx-player-macOS-universal.zip xx-player-linux-x86_64.tar.gz > SHA256SUMS.txt
+          gh release upload "$RELEASE_TAG" xx-player.exe xx-player-macOS-universal.zip xx-player-linux-x86_64.tar.gz SHA256SUMS.txt
