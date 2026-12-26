@@ -172,6 +172,7 @@ struct NativeDeck {
 
 pub struct Cassette {
     image_ids: ImageIds,
+    drew_surface: bool,
     drew_native: bool,
     motion: Motion,
     surface: Option<Surface>,
@@ -183,6 +184,7 @@ impl Default for Cassette {
     fn default() -> Self {
         Self {
             image_ids: ImageIds::default(),
+            drew_surface: false,
             drew_native: false,
             motion: Motion::default(),
             surface: None,
@@ -197,7 +199,15 @@ impl Cassette {
     }
 
     pub(super) fn begin_frame(&mut self) {
+        self.drew_surface = false;
         self.drew_native = false;
+    }
+
+    /// True if the previous frame contained the cassette body (native or
+    /// halfblocks). Both are cell-based; neither needs a destructive clear
+    /// when the next frame is another cassette.
+    pub(super) fn drew_surface(&self) -> bool {
+        self.drew_surface
     }
 
     pub(super) fn drew_native(&self) -> bool {
@@ -712,6 +722,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) -> bool {
         let cassette = &mut app.cassette;
         let surface = cassette.surface.as_mut().unwrap();
         surface.render(f, body, mechanics.0, mechanics.1, &mut cassette.image_ids);
+        cassette.drew_surface = true;
         cassette.drew_native = surface.native.is_some();
         let Labels { paper, left, right, .. } = labels(width, height);
         let ink = Style::default()

@@ -153,21 +153,43 @@ pub fn run(app: &mut App) -> Result<()> {
             #[cfg(windows)]
             let changed = system_media::tick(&mut media, app) || changed;
             let animated = animating(app);
-            let mut sync = SynchronizedFrame::default();
-            // On screen or layout changes, remove graphics (Sixel/Kitty/iTerm2 images persist in cells).
-            if app.screen != last_screen || app.needs_clear {
-                if app.cassette.drew_native() {
-                    sync.begin()?;
-                }
+            let clear_requested = app.screen != last_screen || app.needs_clear;
+            if clear_requested {
                 last_screen = app.screen.clone();
                 app.needs_clear = false;
                 app.art.invalidate();
-                app.cassette.invalidate();
-                hard_clear(&mut terminal);
                 input = true;
             }
             // The final frame completes the fade-out of the cover, meters, and spectrum.
             if input || changed || animated || was_animated {
+                let mut sync = SynchronizedFrame::default();
+                let cassette_continues = app.cassette.drew_surface()
+                    && app.screen == Screen::Main
+                    && app.settings.appearance.layout == crate::config::LayoutStyle::Cassette;
+                // Ratatui clears the terminal in try_draw's autoresize *before*
+                // invoking our render callback. Protect that clear too, even if
+                // the resize event has not been consumed yet. An actual resize
+                // can discard virtual placements without changing the body size.
+                let resized = if app.cassette.drew_native() {
+                    let size = terminal.size()?;
+                    let area = terminal.get_frame().area();
+                    size.width != area.width || size.height != area.height
+                } else {
+                    false
+                };
+                if resized || (clear_requested && !cassette_continues) {
+                    if app.cassette.drew_native() {
+                        sync.begin()?;
+                    }
+                    app.cassette.invalidate();
+                    if clear_requested && !cassette_continues {
+                        // Other layouts may use non-cell-based Sixel/iTerm2 images.
+                        hard_clear(&mut terminal);
+                    }
+                }
+                // Cassette-to-cassette updates are ordinary cell diffs. The
+                // surface's cache key handles palette, cover and geometry changes;
+                // don't draw an empty screen or re-upload a paused, unchanged deck.
                 app.cassette.begin_frame();
                 terminal.try_draw(|f| -> std::io::Result<()> {
                     draw::draw(f, app);

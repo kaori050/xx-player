@@ -245,4 +245,56 @@ mod tests {
         ids.release(true, &mut out).unwrap();
         assert!(out.starts_with(b"\x1bPtmux;\x1b\x1b_Ga=d,d=I"));
     }
+
+    #[test]
+    fn ratatui_diff_switches_every_placeholder_to_the_uploaded_bank() {
+        use ratatui::style::Color;
+
+        let rect = Rect::new(1, 1, 8, 4);
+        let area = Rect::new(0, 0, 12, 6);
+        let mut ids = ImageIds::default();
+        let mut prev = Buffer::empty(area);
+        let mut visible = None;
+        for i in 0..6 {
+            let id = ids.next(0).unwrap();
+            let pixels = RgbaImage::from_pixel(80, 80, Rgba([50 + i, 100, 150, 255]));
+            let mut frame = TileFrame::encode(&pixels, rect, id, false, true).unwrap();
+            let mut next = Buffer::empty(area);
+            frame.render(rect, &mut next);
+            // The graphics packet must be sent independently of the cell diff.
+            let mut out = Vec::new();
+            frame.upload(&mut ids, false, &mut out).unwrap();
+            let packet = String::from_utf8(out).unwrap();
+            if let Some(old) = visible {
+                assert!(!packet.contains(&format!("a=d,d=I,i={old},")));
+            }
+            assert!(packet.contains(&format!("i={id},a=T,U=1")));
+            let [_, r, g, b] = id.to_be_bytes();
+            let diff = prev.diff(&next);
+            assert_eq!(diff.len(), usize::from(rect.width * rect.height));
+            assert!(diff.iter().all(|&(x, y, cell)| rect.contains((x, y).into())
+                && cell.fg == Color::Rgb(r, g, b)
+                && cell.symbol().starts_with(PLACEHOLDER)
+                && cell.symbol().chars().count() == 4));
+            // Unrelated changes and a popup covering part of the image do not
+            // require resending the currently visible image's data.
+            let mut overlay = next.clone();
+            overlay[(0, 0)].set_symbol("!");
+            overlay[(rect.x, rect.y)].reset();
+            let restoration = overlay.diff(&next);
+            assert_eq!(restoration.len(), 2);
+            assert!(
+                restoration
+                    .iter()
+                    .any(|&(x, y, cell)| x == rect.x && y == rect.y && cell.symbol().starts_with(PLACEHOLDER))
+            );
+            let mut idle = Vec::new();
+            frame.upload(&mut ids, false, &mut idle).unwrap();
+            assert!(idle.is_empty());
+            assert!(next.diff(&next).is_empty());
+            ids.select(0);
+            visible = Some(id);
+            prev = next;
+        }
+    }
 }
